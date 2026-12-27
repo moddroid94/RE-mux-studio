@@ -1,10 +1,13 @@
-import { Bookmark, Download, Film, Play, Plus, Terminal } from 'lucide-react';
 import React from 'react';
+import { Film, Terminal, Download, Play, Bookmark, Plus, Magnet } from 'lucide-react';
+
+export type AppTab = 'analyzer' | 'player' | 'builder' | 'queue' | 'torrents' | 'history';
 
 interface NavbarProps {
-  activeTab: 'analyzer' | 'player' | 'builder' | 'queue' | 'history';
-  setActiveTab: (tab: 'analyzer' | 'player' | 'builder' | 'queue' | 'history') => void;
+  activeTab: AppTab;
+  setActiveTab: (tab: AppTab) => void;
   activeJobCount: number;
+  activeTorrentCount: number;
   onNewStreamClick: () => void;
 }
 
@@ -12,10 +15,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   activeTab,
   setActiveTab,
   activeJobCount,
+  activeTorrentCount,
   onNewStreamClick,
 }) => {
   return (
-    <header className="flex items-center justify-between gap-8 px-6 py-3.5 bg-slate-900/90 backdrop-blur-md border-b border-slate-800 sticky top-0 z-40">
+    <header className="flex items-center justify-between gap-6 px-6 py-3.5 bg-slate-900/90 backdrop-blur-md border-b border-slate-800 sticky top-0 z-40">
       {/* Zone 1: Single element brand wordmark */}
       <a
         href="#"
@@ -31,11 +35,11 @@ export const Navbar: React.FC<NavbarProps> = ({
         <span>RE-Mux Studio</span>
       </a>
 
-      {/* Zone 2: 5 single-line clean text nav links */}
-      <nav className="hidden md:flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+      {/* Zone 2: Clean single-line text nav links */}
+      <nav className="hidden md:flex items-center gap-1 text-xs font-semibold text-slate-300">
         <button
           onClick={() => setActiveTab('analyzer')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 ${
             activeTab === 'analyzer'
               ? 'bg-slate-800 text-cyan-400 shadow-sm border border-slate-700/60'
               : 'hover:text-white hover:bg-slate-800/50'
@@ -47,19 +51,19 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         <button
           onClick={() => setActiveTab('player')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 ${
             activeTab === 'player'
               ? 'bg-slate-800 text-cyan-400 shadow-sm border border-slate-700/60'
               : 'hover:text-white hover:bg-slate-800/50'
           }`}
         >
           <Play className="w-4 h-4 text-emerald-400" />
-          <span>Live Preview Player</span>
+          <span>Live Player</span>
         </button>
 
         <button
           onClick={() => setActiveTab('builder')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 ${
             activeTab === 'builder'
               ? 'bg-slate-800 text-cyan-400 shadow-sm border border-slate-700/60'
               : 'hover:text-white hover:bg-slate-800/50'
@@ -71,31 +75,48 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         <button
           onClick={() => setActiveTab('queue')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 relative ${
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 relative ${
             activeTab === 'queue'
               ? 'bg-slate-800 text-cyan-400 shadow-sm border border-slate-700/60'
               : 'hover:text-white hover:bg-slate-800/50'
           }`}
         >
           <Download className="w-4 h-4 text-blue-400" />
-          <span>Download Queue</span>
+          <span>Queue</span>
           {activeJobCount > 0 && (
-            <span className="ml-1 px-1.5 py-0.2 bg-cyan-500 text-slate-950 font-mono text-[10px] font-bold rounded-full">
+            <span className="ml-0.5 px-1.5 py-0.2 bg-cyan-500 text-slate-950 font-mono text-[10px] font-bold rounded-full">
               {activeJobCount}
             </span>
           )}
         </button>
 
         <button
+          onClick={() => setActiveTab('torrents')}
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 relative ${
+            activeTab === 'torrents'
+              ? 'bg-slate-800 text-cyan-400 shadow-sm border border-slate-700/60'
+              : 'hover:text-white hover:bg-slate-800/50'
+          }`}
+        >
+          <Magnet className="w-4 h-4 text-cyan-400" />
+          <span>Torrents</span>
+          {activeTorrentCount > 0 && (
+            <span className="ml-0.5 px-1.5 py-0.2 bg-emerald-400 text-slate-950 font-mono text-[10px] font-bold rounded-full">
+              {activeTorrentCount}
+            </span>
+          )}
+        </button>
+
+        <button
           onClick={() => setActiveTab('history')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg transition-all whitespace-nowrap shrink-0 ${
             activeTab === 'history'
               ? 'bg-slate-800 text-cyan-400 shadow-sm border border-slate-700/60'
               : 'hover:text-white hover:bg-slate-800/50'
           }`}
         >
           <Bookmark className="w-4 h-4 text-purple-400" />
-          <span>Presets & Settings</span>
+          <span>Settings</span>
         </button>
       </nav>
 

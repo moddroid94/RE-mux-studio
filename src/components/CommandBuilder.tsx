@@ -1,15 +1,16 @@
+import React, { useState, useEffect } from 'react';
 import {
-  Bookmark,
-  Check,
-  Code2,
+  Terminal,
   Copy,
-  ExternalLink,
-  FileCode,
+  Check,
   Play,
   RotateCcw,
-  Terminal
+  FileCode,
+  Bookmark,
+  Sparkles,
+  ExternalLink,
+  Code2,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
 import {
   CommandConfig,
   ManifestAnalysis,

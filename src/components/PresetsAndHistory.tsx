@@ -1,18 +1,20 @@
+import React, { useState } from 'react';
 import {
   Bookmark,
-  Check,
-  Cpu,
-  History,
-  Layers,
-  Play,
   Plus,
-  Save,
-  Settings2,
-  Shield,
+  Play,
+  Trash2,
+  Check,
+  History,
   Sparkles,
-  Trash2
+  Layers,
+  Settings2,
+  Sliders,
+  Cpu,
+  Shield,
+  Save,
+  RotateCcw,
 } from 'lucide-react';
-import React, { useState } from 'react';
 import { CommandConfig, DownloadJob, Preset } from '../types/stream';
 
 interface PresetsAndHistoryProps {

@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from 'react';
-import { CommandBuilder } from './components/CommandBuilder';
-import { DownloadManager } from './components/DownloadManager';
-import { Navbar } from './components/Navbar';
-import { PresetsAndHistory } from './components/PresetsAndHistory';
+import React, { useState, useEffect } from 'react';
+import { AppTab, Navbar } from './components/Navbar';
 import { StreamAnalyzer } from './components/StreamAnalyzer';
 import { StreamPlayer } from './components/StreamPlayer';
+import { CommandBuilder } from './components/CommandBuilder';
+import { DownloadManager } from './components/DownloadManager';
 import { TerminalConsole } from './components/TerminalConsole';
+import { PresetsAndHistory } from './components/PresetsAndHistory';
+import { TorrentManager } from './components/TorrentManager';
+import { TorrentPlayer } from './components/TorrentPlayer';
 import {
   CommandConfig,
   DownloadJob,
@@ -14,21 +16,24 @@ import {
   StreamSelections,
 } from './types/stream';
 import {
+  TorrentJob,
+  TorrentPreviewTarget,
+  TorrentPriorityMode,
+} from './types/torrent';
+import {
   buildDownloadJobPlan,
 } from './utils/commandGenerator';
 import {
-  getSavedSelectedPresetId,
-  loadSavedCommandConfig,
   loadSavedPresets,
-  saveCommandConfig,
   savePresets,
+  getSavedSelectedPresetId,
   saveSelectedPresetId,
+  loadSavedCommandConfig,
+  saveCommandConfig,
 } from './utils/presetStorage';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<
-    'analyzer' | 'player' | 'builder' | 'queue' | 'history'
-  >('analyzer');
+  const [activeTab, setActiveTab] = useState<AppTab>('analyzer');
 
   const [streamUrl, setStreamUrl] = useState<string>('');
   const [analysis, setAnalysis] = useState<ManifestAnalysis | null>(null);
@@ -57,6 +62,12 @@ export default function App() {
   // Active Jobs and Active Log Modal Job ID
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [activeLogsJobId, setActiveLogsJobId] = useState<string | null>(null);
+
+  // Active Torrents and Preview Player Target
+  const [torrents, setTorrents] = useState<TorrentJob[]>([]);
+  const [torrentPreviewTarget, setTorrentPreviewTarget] =
+    useState<TorrentPreviewTarget | null>(null);
+  const [playerSourceMode, setPlayerSourceMode] = useState<'stream' | 'torrent'>('stream');
 
   // Derive active modal job from jobs array
   const activeLogsJob = jobs.find((j) => j.id === activeLogsJobId) || null;
@@ -172,6 +183,48 @@ export default function App() {
     };
   }, []);
 
+  // Stable EventSource SSE Stream for Torrents & Magnets
+  useEffect(() => {
+    let torrentSSE: EventSource | null = null;
+    let torrentPoll: NodeJS.Timeout | null = null;
+
+    const connectTorrentSSE = () => {
+      torrentSSE = new EventSource('/api/torrent/events');
+      torrentSSE.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (Array.isArray(data.torrents)) {
+            setTorrents(data.torrents);
+          }
+        } catch (err) {
+          console.error('[Torrent SSE Error]', err);
+        }
+      };
+      torrentSSE.onerror = () => {
+        torrentSSE?.close();
+      };
+    };
+
+    connectTorrentSSE();
+
+    torrentPoll = setInterval(async () => {
+      if (!torrentSSE || torrentSSE.readyState === EventSource.CLOSED) {
+        try {
+          const res = await fetch('/api/torrent/jobs');
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.torrents)) setTorrents(data.torrents);
+          }
+        } catch {}
+      }
+    }, 2500);
+
+    return () => {
+      if (torrentSSE) torrentSSE.close();
+      if (torrentPoll) clearInterval(torrentPoll);
+    };
+  }, []);
+
   // Launch Download Runner Task (supports optional explicit edited command from Command Editor)
   const handleStartDownload = async (customCommand?: string) => {
     if (!analysis) return;
@@ -241,9 +294,121 @@ export default function App() {
     }
   };
 
+  // Torrent API handlers
+  const handleAddMagnet = async (magnet: string, mode: TorrentPriorityMode) => {
+    const res = await fetch('/api/torrent/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ magnet, priorityMode: mode }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to add magnet link.');
+    }
+    if (data.torrent) {
+      setTorrents((prev) => [
+        data.torrent,
+        ...prev.filter((t) => t.id !== data.torrent.id),
+      ]);
+    }
+  };
+
+  const handleAddTorrentFile = async (
+    fileName: string,
+    torrentBase64: string,
+    mode: TorrentPriorityMode
+  ) => {
+    const res = await fetch('/api/torrent/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName, torrentBase64, priorityMode: mode }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to upload .torrent file.');
+    }
+    if (data.torrent) {
+      setTorrents((prev) => [
+        data.torrent,
+        ...prev.filter((t) => t.id !== data.torrent.id),
+      ]);
+    }
+  };
+
+  const handlePrioritizeTorrentFile = async (
+    torrentId: string,
+    fileIndex: number,
+    mode?: TorrentPriorityMode
+  ) => {
+    const res = await fetch(`/api/torrent/${encodeURIComponent(torrentId)}/prioritize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileIndex, mode }),
+    });
+    const data = await res.json();
+    if (data.success && data.torrent) {
+      setTorrents((prev) =>
+        prev.map((t) => (t.id === torrentId ? data.torrent : t))
+      );
+    }
+  };
+
+  const handleControlTorrent = async (
+    torrentId: string,
+    action: 'pause' | 'resume'
+  ) => {
+    const res = await fetch(`/api/torrent/${encodeURIComponent(torrentId)}/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    const data = await res.json();
+    if (data.success && data.torrent) {
+      setTorrents((prev) =>
+        prev.map((t) => (t.id === torrentId ? data.torrent : t))
+      );
+    }
+  };
+
+  const handleDeleteTorrent = async (torrentId: string, deleteFiles: boolean) => {
+    const res = await fetch(`/api/torrent/${encodeURIComponent(torrentId)}/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deleteFiles }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      setTorrents((prev) => prev.filter((t) => t.id !== torrentId));
+    }
+  };
+
   const activeJobCount = jobs.filter(
     (j) => j.status.includes('downloading') || j.status === 'muxing'
   ).length;
+
+  const activeTorrentCount = torrents.filter(
+    (t) =>
+      t.status === 'metadata' ||
+      t.status === 'head-tail' ||
+      t.status === 'sequential'
+  ).length;
+
+  const selectedPlayerTorrent = torrentPreviewTarget
+    ? torrents.find(
+        (t) =>
+          t.id === torrentPreviewTarget.torrentId ||
+          t.infoHash === torrentPreviewTarget.torrentId
+      ) || null
+    : torrents.find((t) => t.files.some((f) => f.isVideo)) || null;
+  const selectedPlayerTorrentFile = selectedPlayerTorrent
+    ? torrentPreviewTarget &&
+      (selectedPlayerTorrent.id === torrentPreviewTarget.torrentId ||
+        selectedPlayerTorrent.infoHash === torrentPreviewTarget.torrentId)
+      ? selectedPlayerTorrent.files[torrentPreviewTarget.fileIndex] || null
+      : selectedPlayerTorrent.activeVideoFileIndex !== null
+      ? selectedPlayerTorrent.files[selectedPlayerTorrent.activeVideoFileIndex] || null
+      : selectedPlayerTorrent.files.find((f) => f.isVideo) || null
+    : null;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
@@ -252,6 +417,7 @@ export default function App() {
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         activeJobCount={activeJobCount}
+        activeTorrentCount={activeTorrentCount}
         onNewStreamClick={() => setActiveTab('analyzer')}
       />
 
@@ -278,12 +444,57 @@ export default function App() {
         )}
 
         {activeTab === 'player' && (
-          <StreamPlayer
-            streamUrl={streamUrl}
-            analysis={analysis}
-            selections={selections}
-            onStartDownload={() => handleStartDownload()}
-          />
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2 bg-slate-900 border border-slate-800 rounded-xl p-1.5 w-fit">
+              <button
+                onClick={() => setPlayerSourceMode('stream')}
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all ${
+                  playerSourceMode === 'stream'
+                    ? 'bg-cyan-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                HLS / DASH Stream
+              </button>
+              <button
+                onClick={() => setPlayerSourceMode('torrent')}
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all ${
+                  playerSourceMode === 'torrent'
+                    ? 'bg-cyan-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                Torrent / Magnet Preview
+              </button>
+            </div>
+
+            {playerSourceMode === 'stream' ? (
+              <StreamPlayer
+                streamUrl={streamUrl}
+                analysis={analysis}
+                selections={selections}
+                onStartDownload={() => handleStartDownload()}
+              />
+            ) : selectedPlayerTorrent && selectedPlayerTorrentFile ? (
+              <TorrentPlayer
+                torrent={selectedPlayerTorrent}
+                file={selectedPlayerTorrentFile}
+              />
+            ) : (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-12 text-center space-y-4">
+                <h3 className="text-base font-bold text-white">No torrent loaded for preview</h3>
+                <p className="text-xs text-slate-400 max-w-md mx-auto">
+                  Add a magnet link or upload a .torrent file in the Torrents tab to stream it directly with first-and-last-part priority.
+                </p>
+                <button
+                  onClick={() => setActiveTab('torrents')}
+                  className="px-4 py-2 text-xs font-bold text-slate-950 bg-cyan-400 hover:bg-cyan-300 rounded-xl"
+                >
+                  Open Torrents Tab
+                </button>
+              </div>
+            )}
+          </div>
         )}
 
         {activeTab === 'builder' && (
@@ -304,6 +515,22 @@ export default function App() {
             onDeleteJob={handleDeleteJob}
             onOpenLogs={(job) => setActiveLogsJobId(job.id)}
             onNewStreamClick={() => setActiveTab('analyzer')}
+          />
+        )}
+
+        {activeTab === 'torrents' && (
+          <TorrentManager
+            torrents={torrents}
+            previewTarget={torrentPreviewTarget}
+            onSelectPreview={(target) => {
+              setTorrentPreviewTarget(target);
+              if (target) setPlayerSourceMode('torrent');
+            }}
+            onAddMagnet={handleAddMagnet}
+            onAddTorrentFile={handleAddTorrentFile}
+            onPrioritizeFile={handlePrioritizeTorrentFile}
+            onControlTorrent={handleControlTorrent}
+            onDeleteTorrent={handleDeleteTorrent}
           />
         )}
 

@@ -1,5 +1,5 @@
-import { CommandConfig, Preset } from '../types/stream';
-import { DEFAULT_COMMAND_CONFIG } from './commandGenerator';
+import { CommandConfig, Preset, StreamSelections } from '../types/stream';
+import { DEFAULT_COMMAND_CONFIG, DEFAULT_STREAM_SELECTIONS } from './commandGenerator';
 
 export const BUILTIN_PRESETS: Preset[] = [
   {

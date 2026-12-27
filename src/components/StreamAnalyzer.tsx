@@ -1,26 +1,26 @@
+import React, { useState, useEffect } from 'react';
 import {
-  Bookmark,
-  Check,
-  CheckCircle2,
-  Copy,
-  Download,
   Film,
+  Search,
+  Key,
+  ShieldAlert,
+  CheckCircle2,
+  Volume2,
+  Subtitles,
+  Sparkles,
+  Play,
+  Terminal,
+  Download,
+  Sliders,
+  Plus,
+  Trash2,
   Globe,
+  Copy,
+  Check,
   History,
   Info,
-  Key,
-  Play,
-  Plus,
-  Search,
-  ShieldAlert,
-  Sliders,
-  Sparkles,
-  Subtitles,
-  Terminal,
-  Trash2,
-  Volume2,
+  Bookmark,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
 import {
   CommandConfig,
   ManifestAnalysis,
@@ -28,8 +28,9 @@ import {
   StreamSelections,
 } from '../types/stream';
 import {
+  clearUrlHistory,
   getUrlHistory,
-  saveUrlToHistory
+  saveUrlToHistory,
 } from '../utils/sampleStreams';
 
 interface StreamAnalyzerProps {

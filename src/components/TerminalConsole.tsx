@@ -1,14 +1,14 @@
+import React, { useState, useEffect, useRef } from 'react';
 import {
-  ArrowDown,
-  Check,
-  Copy,
-  Download,
-  Filter,
-  Search,
   Terminal as TerminalIcon,
   X,
+  Copy,
+  Check,
+  Download,
+  Search,
+  Filter,
+  ArrowDown,
 } from 'lucide-react';
-import React, { useEffect, useRef, useState } from 'react';
 import { DownloadJob } from '../types/stream';
 
 interface TerminalConsoleProps {
