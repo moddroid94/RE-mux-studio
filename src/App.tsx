@@ -16,10 +16,12 @@ import {
   StreamSelections,
 } from './types/stream';
 import {
+  TorrentEngine,
   TorrentJob,
   TorrentPreviewTarget,
   TorrentPriorityMode,
 } from './types/torrent';
+import { browserTorrent } from './services/browserTorrent';
 import {
   buildDownloadJobPlan,
 } from './utils/commandGenerator';
@@ -63,11 +65,16 @@ export default function App() {
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [activeLogsJobId, setActiveLogsJobId] = useState<string | null>(null);
 
-  // Active Torrents and Preview Player Target
-  const [torrents, setTorrents] = useState<TorrentJob[]>([]);
+  // Active Torrents (hybrid: lightweight server TCP/UDP relay + pure browser WebRTC)
+  const [browserTorrents, setBrowserTorrents] = useState<TorrentJob[]>([]);
+  const [serverTorrents, setServerTorrents] = useState<TorrentJob[]>([]);
   const [torrentPreviewTarget, setTorrentPreviewTarget] =
     useState<TorrentPreviewTarget | null>(null);
   const [playerSourceMode, setPlayerSourceMode] = useState<'stream' | 'torrent'>('stream');
+
+  const torrents = [...serverTorrents, ...browserTorrents].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
 
   // Derive active modal job from jobs array
   const activeLogsJob = jobs.find((j) => j.id === activeLogsJobId) || null;
@@ -183,45 +190,30 @@ export default function App() {
     };
   }, []);
 
-  // Stable EventSource SSE Stream for Torrents & Magnets
+  // Subscribe to both in-browser WebTorrent and lightweight server TCP/UDP relay SSE
   useEffect(() => {
-    let torrentSSE: EventSource | null = null;
-    let torrentPoll: NodeJS.Timeout | null = null;
+    const unsubBrowser = browserTorrent.subscribe(setBrowserTorrents);
 
-    const connectTorrentSSE = () => {
-      torrentSSE = new EventSource('/api/torrent/events');
-      torrentSSE.onmessage = (event) => {
+    let relaySSE: EventSource | null = null;
+    const connectRelaySSE = () => {
+      relaySSE = new EventSource('/api/torrent/events');
+      relaySSE.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
           if (Array.isArray(data.torrents)) {
-            setTorrents(data.torrents);
-          }
-        } catch (err) {
-          console.error('[Torrent SSE Error]', err);
-        }
-      };
-      torrentSSE.onerror = () => {
-        torrentSSE?.close();
-      };
-    };
-
-    connectTorrentSSE();
-
-    torrentPoll = setInterval(async () => {
-      if (!torrentSSE || torrentSSE.readyState === EventSource.CLOSED) {
-        try {
-          const res = await fetch('/api/torrent/jobs');
-          if (res.ok) {
-            const data = await res.json();
-            if (Array.isArray(data.torrents)) setTorrents(data.torrents);
+            setServerTorrents(data.torrents);
           }
         } catch {}
-      }
-    }, 2500);
+      };
+      relaySSE.onerror = () => {
+        relaySSE?.close();
+      };
+    };
+    connectRelaySSE();
 
     return () => {
-      if (torrentSSE) torrentSSE.close();
-      if (torrentPoll) clearInterval(torrentPoll);
+      unsubBrowser();
+      relaySSE?.close();
     };
   }, []);
 
@@ -294,8 +286,24 @@ export default function App() {
     }
   };
 
-  // Torrent API handlers
-  const handleAddMagnet = async (magnet: string, mode: TorrentPriorityMode) => {
+  // Hybrid Torrent handlers (routes cleanly to Server TCP/UDP Relay or Browser WebRTC)
+  const fileToBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+      reader.onerror = () => reject(new Error('Failed to read .torrent file.'));
+      reader.readAsDataURL(file);
+    });
+
+  const handleAddMagnet = async (
+    magnet: string,
+    mode: TorrentPriorityMode,
+    engine: TorrentEngine
+  ) => {
+    if (engine === 'browser-p2p') {
+      await browserTorrent.addMagnet(magnet, mode);
+      return;
+    }
     const res = await fetch('/api/torrent/add', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -303,10 +311,10 @@ export default function App() {
     });
     const data = await res.json();
     if (!res.ok || !data.success) {
-      throw new Error(data.error || 'Failed to add magnet link.');
+      throw new Error(data.error || 'Failed to add magnet to server relay.');
     }
     if (data.torrent) {
-      setTorrents((prev) => [
+      setServerTorrents((prev) => [
         data.torrent,
         ...prev.filter((t) => t.id !== data.torrent.id),
       ]);
@@ -314,21 +322,32 @@ export default function App() {
   };
 
   const handleAddTorrentFile = async (
-    fileName: string,
-    torrentBase64: string,
-    mode: TorrentPriorityMode
+    file: File,
+    mode: TorrentPriorityMode,
+    engine: TorrentEngine
   ) => {
+    if (engine === 'browser-p2p') {
+      await browserTorrent.addTorrentFile(file, mode);
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.torrent')) {
+      throw new Error('Please choose a valid .torrent file.');
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      throw new Error('The .torrent file exceeds the 5 MB limit.');
+    }
+    const torrentBase64 = await fileToBase64(file);
     const res = await fetch('/api/torrent/add', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileName, torrentBase64, priorityMode: mode }),
+      body: JSON.stringify({ fileName: file.name, torrentBase64, priorityMode: mode }),
     });
     const data = await res.json();
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to upload .torrent file.');
     }
     if (data.torrent) {
-      setTorrents((prev) => [
+      setServerTorrents((prev) => [
         data.torrent,
         ...prev.filter((t) => t.id !== data.torrent.id),
       ]);
@@ -336,49 +355,65 @@ export default function App() {
   };
 
   const handlePrioritizeTorrentFile = async (
-    torrentId: string,
+    torrent: TorrentJob,
     fileIndex: number,
     mode?: TorrentPriorityMode
   ) => {
-    const res = await fetch(`/api/torrent/${encodeURIComponent(torrentId)}/prioritize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileIndex, mode }),
-    });
-    const data = await res.json();
-    if (data.success && data.torrent) {
-      setTorrents((prev) =>
-        prev.map((t) => (t.id === torrentId ? data.torrent : t))
-      );
+    if (torrent.engine === 'browser-p2p') {
+      browserTorrent.prioritizeFile(torrent.id, fileIndex, mode);
+      return;
     }
+    try {
+      const res = await fetch(`/api/torrent/${encodeURIComponent(torrent.id)}/prioritize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIndex, mode }),
+      });
+      const data = await res.json();
+      if (data.success && data.torrent) {
+        setServerTorrents((prev) =>
+          prev.map((t) => (t.id === torrent.id ? data.torrent : t))
+        );
+      }
+    } catch {}
   };
 
   const handleControlTorrent = async (
-    torrentId: string,
+    torrent: TorrentJob,
     action: 'pause' | 'resume'
   ) => {
-    const res = await fetch(`/api/torrent/${encodeURIComponent(torrentId)}/control`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action }),
-    });
-    const data = await res.json();
-    if (data.success && data.torrent) {
-      setTorrents((prev) =>
-        prev.map((t) => (t.id === torrentId ? data.torrent : t))
-      );
+    if (torrent.engine === 'browser-p2p') {
+      browserTorrent.control(torrent.id, action);
+      return;
     }
+    try {
+      const res = await fetch(`/api/torrent/${encodeURIComponent(torrent.id)}/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json();
+      if (data.success && data.torrent) {
+        setServerTorrents((prev) =>
+          prev.map((t) => (t.id === torrent.id ? data.torrent : t))
+        );
+      }
+    } catch {}
   };
 
-  const handleDeleteTorrent = async (torrentId: string, deleteFiles: boolean) => {
-    const res = await fetch(`/api/torrent/${encodeURIComponent(torrentId)}/delete`, {
+  const handleDeleteTorrent = async (torrent: TorrentJob) => {
+    if (torrent.engine === 'browser-p2p') {
+      await browserTorrent.deleteTorrent(torrent.id);
+      return;
+    }
+    const res = await fetch(`/api/torrent/${encodeURIComponent(torrent.id)}/delete`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deleteFiles }),
+      body: JSON.stringify({ deleteFiles: true }),
     });
     const data = await res.json();
     if (data.success) {
-      setTorrents((prev) => prev.filter((t) => t.id !== torrentId));
+      setServerTorrents((prev) => prev.filter((t) => t.id !== torrent.id));
     }
   };
 

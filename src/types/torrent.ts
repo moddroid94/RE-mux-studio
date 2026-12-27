@@ -1,3 +1,5 @@
+export type TorrentEngine = 'server-relay' | 'browser-p2p';
+
 export type TorrentPriorityPhase =
   | 'metadata'
   | 'head-tail'
@@ -7,36 +9,6 @@ export type TorrentPriorityPhase =
   | 'error';
 
 export type TorrentPriorityMode = 'head-tail-sequential' | 'full' | 'preview-only';
-
-export interface TorrentFileProbeAudioTrack {
-  index: number;
-  language: string;
-  title: string;
-  codec: string;
-  channels: number;
-}
-
-export interface TorrentFileProbeSubtitleTrack {
-  index: number;
-  language: string;
-  title: string;
-  codec: string;
-}
-
-export interface TorrentFileProbe {
-  probed: boolean;
-  durationSeconds?: number;
-  width?: number;
-  height?: number;
-  videoCodec?: string;
-  audioCodec?: string;
-  formatName?: string;
-  bitRate?: number;
-  browserCompatible: boolean;
-  compatibilityNote?: string;
-  audioTracks: TorrentFileProbeAudioTrack[];
-  subtitleTracks: TorrentFileProbeSubtitleTrack[];
-}
 
 export interface TorrentFileInfo {
   index: number;
@@ -51,6 +23,9 @@ export interface TorrentFileInfo {
   mimeType: string;
   extension: string;
   browserNative: boolean;
+  durationSeconds?: number;
+  resolution?: string;
+  codecHint?: string;
   firstPiece: number;
   lastPiece: number;
   totalPieces: number;
@@ -67,16 +42,16 @@ export interface TorrentFileInfo {
   headBytes: number;
   tailBytes: number;
   headTailReady: boolean;
-  pieceMap: number[]; // Compact bucket states: 0=missing, 1=partial, 2=done, 3=headDone, 4=tailDone, 5=headPriority, 6=tailPriority
-  probe?: TorrentFileProbe;
+  pieceMap: number[]; // 0=missing, 1=partial, 2=done, 3=headDone, 4=tailDone, 5=headPriority, 6=tailPriority
 }
 
 export interface TorrentJob {
-  id: string; // infoHash or temp id while fetching metadata
+  id: string;
   infoHash: string;
   magnetURI: string;
   name: string;
   source: 'magnet' | 'torrent-file';
+  engine: TorrentEngine;
   status: TorrentPriorityPhase;
   priorityMode: TorrentPriorityMode;
   progress: number; // 0-100
@@ -103,4 +78,5 @@ export interface TorrentJob {
 export interface TorrentPreviewTarget {
   torrentId: string;
   fileIndex: number;
+  engine: TorrentEngine;
 }

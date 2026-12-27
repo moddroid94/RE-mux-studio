@@ -11,16 +11,20 @@ import {
   FileText,
   FileVideo,
   FolderOpen,
+  Globe,
   HardDrive,
   Loader2,
   Magnet,
   Pause,
   Play,
+  Server,
   ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-react';
+import { browserTorrent } from '../services/browserTorrent';
 import {
+  TorrentEngine,
   TorrentFileInfo,
   TorrentJob,
   TorrentPreviewTarget,
@@ -33,11 +37,23 @@ interface TorrentManagerProps {
   torrents: TorrentJob[];
   previewTarget: TorrentPreviewTarget | null;
   onSelectPreview: (target: TorrentPreviewTarget | null) => void;
-  onAddMagnet: (magnet: string, mode: TorrentPriorityMode) => Promise<void>;
-  onAddTorrentFile: (fileName: string, base64: string, mode: TorrentPriorityMode) => Promise<void>;
-  onPrioritizeFile: (torrentId: string, fileIndex: number, mode?: TorrentPriorityMode) => Promise<void>;
-  onControlTorrent: (torrentId: string, action: 'pause' | 'resume') => Promise<void>;
-  onDeleteTorrent: (torrentId: string, deleteFiles: boolean) => Promise<void>;
+  onAddMagnet: (
+    magnet: string,
+    mode: TorrentPriorityMode,
+    engine: TorrentEngine
+  ) => Promise<void>;
+  onAddTorrentFile: (
+    file: File,
+    mode: TorrentPriorityMode,
+    engine: TorrentEngine
+  ) => Promise<void>;
+  onPrioritizeFile: (
+    torrent: TorrentJob,
+    fileIndex: number,
+    mode?: TorrentPriorityMode
+  ) => void;
+  onControlTorrent: (torrent: TorrentJob, action: 'pause' | 'resume') => void;
+  onDeleteTorrent: (torrent: TorrentJob) => Promise<void>;
 }
 
 const formatSpeed = (bps: number): string => {
@@ -76,15 +92,17 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const playerAnchorRef = useRef<HTMLDivElement | null>(null);
 
+  const [engine, setEngine] = useState<TorrentEngine>('server-relay');
   const [magnetInput, setMagnetInput] = useState('');
-  const [priorityMode, setPriorityMode] = useState<TorrentPriorityMode>('head-tail-sequential');
+  const [priorityMode, setPriorityMode] = useState<TorrentPriorityMode>('preview-only');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
 
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
 
   const totalDownSpeed = torrents.reduce((acc, t) => acc + (t.downloadSpeedBps || 0), 0);
   const totalUpSpeed = torrents.reduce((acc, t) => acc + (t.uploadSpeedBps || 0), 0);
@@ -95,13 +113,20 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
 
   const activePreviewTorrent = previewTarget
     ? torrents.find(
-        (t) => t.id === previewTarget.torrentId || t.infoHash === previewTarget.torrentId
+        (t) =>
+          t.engine === previewTarget.engine &&
+          (t.id === previewTarget.torrentId || t.infoHash === previewTarget.torrentId)
       ) || null
     : null;
   const activePreviewFile =
     activePreviewTorrent && previewTarget
       ? activePreviewTorrent.files[previewTarget.fileIndex] || null
       : null;
+
+  const handleEngineSwitch = (next: TorrentEngine) => {
+    setEngine(next);
+    setPriorityMode(next === 'server-relay' ? 'preview-only' : 'head-tail-sequential');
+  };
 
   const handleMagnetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -117,7 +142,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
     }
     setIsSubmitting(true);
     try {
-      await onAddMagnet(trimmed, priorityMode);
+      await onAddMagnet(trimmed, priorityMode, engine);
       setMagnetInput('');
     } catch (err: any) {
       setFormError(err?.message || 'Failed to add magnet link.');
@@ -128,43 +153,39 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
 
   const processTorrentFile = async (file: File) => {
     setFormError(null);
-    if (!file.name.toLowerCase().endsWith('.torrent')) {
-      setFormError('Please select a valid .torrent file.');
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setFormError('The .torrent file exceeds the 5 MB limit.');
-      return;
-    }
-
     setIsSubmitting(true);
     try {
-      const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const result = typeof reader.result === 'string' ? reader.result : '';
-          resolve(result);
-        };
-        reader.onerror = () => reject(new Error('Failed to read .torrent file.'));
-        reader.readAsDataURL(file);
-      });
-      await onAddTorrentFile(file.name, base64, priorityMode);
+      await onAddTorrentFile(file, priorityMode, engine);
     } catch (err: any) {
-      setFormError(err?.message || 'Failed to upload .torrent file.');
+      setFormError(err?.message || 'Failed to load .torrent file.');
     } finally {
       setIsSubmitting(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
-  const handleOpenPreview = async (torrent: TorrentJob, file: TorrentFileInfo) => {
-    try {
-      await onPrioritizeFile(torrent.id, file.index);
-    } catch {}
-    onSelectPreview({ torrentId: torrent.id, fileIndex: file.index });
+  const handleOpenPreview = (torrent: TorrentJob, file: TorrentFileInfo) => {
+    onPrioritizeFile(torrent, file.index);
+    onSelectPreview({
+      torrentId: torrent.id,
+      fileIndex: file.index,
+      engine: torrent.engine,
+    });
     setTimeout(() => {
       playerAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 60);
+  };
+
+  const handleBrowserSave = async (torrentId: string, fileIndex: number) => {
+    const key = `${torrentId}:${fileIndex}`;
+    setSavingKey(key);
+    try {
+      await browserTorrent.saveFileToDisk(torrentId, fileIndex);
+    } catch (err: any) {
+      setFormError(err?.message || 'Failed to save file.');
+    } finally {
+      setSavingKey(null);
+    }
   };
 
   const handleCopyHash = (id: string, text: string) => {
@@ -173,16 +194,20 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  const handleDeleteClick = (id: string) => {
-    if (confirmDeleteId === id) {
-      if (previewTarget?.torrentId === id) {
+  const handleDeleteClick = (torrent: TorrentJob) => {
+    const key = `${torrent.engine}:${torrent.id}`;
+    if (confirmDeleteKey === key) {
+      if (
+        previewTarget?.engine === torrent.engine &&
+        previewTarget?.torrentId === torrent.id
+      ) {
         onSelectPreview(null);
       }
-      onDeleteTorrent(id, true);
-      setConfirmDeleteId(null);
+      onDeleteTorrent(torrent);
+      setConfirmDeleteKey(null);
     } else {
-      setConfirmDeleteId(id);
-      setTimeout(() => setConfirmDeleteId((prev) => (prev === id ? null : prev)), 4000);
+      setConfirmDeleteKey(key);
+      setTimeout(() => setConfirmDeleteKey((prev) => (prev === key ? null : prev)), 4000);
     }
   };
 
@@ -191,7 +216,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
       case 'metadata':
         return (
           <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase bg-amber-500/10 text-amber-300 border border-amber-500/30 rounded flex items-center gap-1">
-            <Loader2 className="w-3 h-3 animate-spin" /> Resolving Metadata
+            <Loader2 className="w-3 h-3 animate-spin" /> Finding Peers
           </span>
         );
       case 'head-tail':
@@ -203,7 +228,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
       case 'sequential':
         return (
           <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase bg-blue-500/10 text-blue-300 border border-blue-500/30 rounded flex items-center gap-1">
-            <Download className="w-3 h-3 animate-bounce" /> Sequential Download
+            <Download className="w-3 h-3 animate-bounce" /> Streaming
           </span>
         );
       case 'complete':
@@ -230,7 +255,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
 
   return (
     <div className="space-y-6 pb-12">
-      {/* Integrated Torrent Web Player (renders smoothly when a file is selected) */}
+      {/* Integrated Player */}
       <div ref={playerAnchorRef} className="scroll-mt-20">
         {activePreviewTorrent && activePreviewFile && (
           <TorrentPlayer
@@ -241,22 +266,69 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
         )}
       </div>
 
-      {/* Add Magnet / .torrent File Card */}
+      {/* Add Magnet / .torrent Card */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-xl font-bold text-white flex items-center gap-2">
               <Magnet className="w-5 h-5 text-cyan-400" />
-              Torrent Downloader &amp; Web Player
+              Torrent Downloader &amp; Direct Player
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Download magnet links or .torrent files directly and preview films immediately. The first and last parts download first so the timeline populates before playback begins.
+              Connects to desktop TCP/UDP peers via a lightweight, zero-transcode byte-range relay (or pure WebRTC in your browser). Always downloads first and last parts first for an immediate timeline.
             </p>
           </div>
           <div className="flex items-center gap-2 text-[11px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0">
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>Head + Tail Priority Active</span>
+            <span>Head + Tail First</span>
           </div>
+        </div>
+
+        {/* Engine Switch */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={() => handleEngineSwitch('server-relay')}
+            className={`text-left p-3.5 rounded-xl border transition-all flex items-start gap-3 ${
+              engine === 'server-relay'
+                ? 'bg-cyan-500/10 border-cyan-500/50 text-white'
+                : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
+            }`}
+          >
+            <Server
+              className={`w-4 h-4 mt-0.5 shrink-0 ${
+                engine === 'server-relay' ? 'text-cyan-400' : 'text-slate-500'
+              }`}
+            />
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold">Low-Load Server Relay (TCP/UDP)</div>
+              <div className="text-[11px] text-slate-400">
+                Supports all desktop BitTorrent peers · zero transcoding · 2 MB range chunks · 24 max connections · idle auto-pause.
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleEngineSwitch('browser-p2p')}
+            className={`text-left p-3.5 rounded-xl border transition-all flex items-start gap-3 ${
+              engine === 'browser-p2p'
+                ? 'bg-emerald-500/10 border-emerald-500/50 text-white'
+                : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
+            }`}
+          >
+            <Globe
+              className={`w-4 h-4 mt-0.5 shrink-0 ${
+                engine === 'browser-p2p' ? 'text-emerald-400' : 'text-slate-500'
+              }`}
+            />
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold">Browser Only (WebRTC P2P)</div>
+              <div className="text-[11px] text-slate-400">
+                Zero server bandwidth or memory · works with WebRTC (<span className="font-mono">wss://</span>) peers and WebSeeds.
+              </div>
+            </div>
+          </button>
         </div>
 
         {/* Magnet Input Form */}
@@ -279,8 +351,8 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
               className="px-3 py-2.5 text-xs font-bold bg-slate-950 border border-slate-700 rounded-xl text-slate-200 focus:outline-none focus:border-cyan-400"
               title="Piece priority strategy"
             >
+              <option value="preview-only">Preview Only (Minimal Disk &amp; Load)</option>
               <option value="head-tail-sequential">First &amp; Last First → Sequential</option>
-              <option value="preview-only">Preview Only (Head + Tail + Playhead)</option>
               <option value="full">Full Torrent (All Files)</option>
             </select>
 
@@ -299,7 +371,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
           </div>
         </form>
 
-        {/* Drag & Drop .torrent File Upload */}
+        {/* Drag & Drop .torrent File */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -335,10 +407,12 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
             </div>
             <div>
               <p className="font-bold text-slate-200">
-                Upload or drop a <span className="font-mono text-cyan-300">.torrent</span> file
+                Load or drop a <span className="font-mono text-cyan-300">.torrent</span> file
               </p>
               <p className="text-[11px] text-slate-500">
-                Parsed directly on the server into <span className="font-mono">./downloads/torrents</span> (max 5 MB).
+                {engine === 'server-relay'
+                  ? 'Routed via lightweight TCP/UDP relay (max 5 MB .torrent).'
+                  : 'Kept strictly inside your browser memory (max 5 MB .torrent).'}
               </p>
             </div>
           </div>
@@ -354,7 +428,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
           </div>
         )}
 
-        {/* Metrics Summary Row */}
+        {/* Metrics Summary */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 pt-3 border-t border-slate-800">
           <div className="bg-slate-950 border border-slate-800/80 p-3 rounded-xl">
             <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block">
@@ -387,7 +461,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
         </div>
       </div>
 
-      {/* Torrent Queue List */}
+      {/* Queue List */}
       {torrents.length === 0 ? (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-12 text-center space-y-3">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-center text-slate-600">
@@ -395,28 +469,38 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
           </div>
           <h3 className="text-base font-bold text-white">No torrents loaded yet</h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Paste a magnet link or upload a <span className="font-mono text-slate-300">.torrent</span> file above to download directly and stream films with immediate timeline population.
+            Paste a magnet link or drop a{' '}
+            <span className="font-mono text-slate-300">.torrent</span> file above to stream directly with first-and-last-part priority.
           </p>
         </div>
       ) : (
         <div className="space-y-4">
           {torrents.map((torrent) => {
+            const cardKey = `${torrent.engine}:${torrent.id}`;
             const activeVideoFile =
               torrent.activeVideoFileIndex !== null
                 ? torrent.files[torrent.activeVideoFileIndex]
                 : torrent.files.find((f) => f.isVideo) || null;
-            const isExpanded = Boolean(expandedIds[torrent.id]);
+            const isExpanded = Boolean(expandedIds[cardKey]);
 
             return (
               <div
-                key={torrent.id}
+                key={cardKey}
                 className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-4 hover:border-slate-700/80 transition-all"
               >
-                {/* Header */}
                 <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       {renderPhaseBadge(torrent.status)}
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded border ${
+                          torrent.engine === 'server-relay'
+                            ? 'bg-slate-800 text-cyan-300 border-slate-700'
+                            : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                        }`}
+                      >
+                        {torrent.engine === 'server-relay' ? 'TCP/UDP Relay' : 'Browser P2P'}
+                      </span>
                       {torrent.headTailReady && activeVideoFile && (
                         <span className="px-2 py-0.5 text-[10px] font-bold uppercase bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 rounded">
                           Timeline Ready
@@ -424,12 +508,12 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                       )}
                       {torrent.infoHash && (
                         <button
-                          onClick={() => handleCopyHash(torrent.id, torrent.infoHash)}
+                          onClick={() => handleCopyHash(cardKey, torrent.infoHash)}
                           className="text-[10px] font-mono text-slate-400 hover:text-cyan-300 flex items-center gap-1"
                           title="Copy info-hash"
                         >
                           <span>{torrent.infoHash.slice(0, 12)}…</span>
-                          {copiedId === torrent.id ? (
+                          {copiedId === cardKey ? (
                             <Check className="w-3 h-3 text-emerald-400" />
                           ) : (
                             <Copy className="w-3 h-3" />
@@ -462,7 +546,6 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                     </div>
                   </div>
 
-                  {/* Card Actions */}
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {activeVideoFile && (
                       <button
@@ -476,14 +559,14 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
 
                     {torrent.status === 'paused' ? (
                       <button
-                        onClick={() => onControlTorrent(torrent.id, 'resume')}
+                        onClick={() => onControlTorrent(torrent, 'resume')}
                         className="px-3 py-1.5 text-xs font-bold text-emerald-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg flex items-center gap-1.5"
                       >
                         <Play className="w-3.5 h-3.5" /> Resume
                       </button>
                     ) : (
                       <button
-                        onClick={() => onControlTorrent(torrent.id, 'pause')}
+                        onClick={() => onControlTorrent(torrent, 'pause')}
                         className="px-3 py-1.5 text-xs font-bold text-amber-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg flex items-center gap-1.5"
                       >
                         <Pause className="w-3.5 h-3.5" /> Pause
@@ -495,7 +578,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                         onClick={() =>
                           setExpandedIds((prev) => ({
                             ...prev,
-                            [torrent.id]: !prev[torrent.id],
+                            [cardKey]: !prev[cardKey],
                           }))
                         }
                         className="px-3 py-1.5 text-xs font-bold text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg flex items-center gap-1.5"
@@ -511,21 +594,19 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                     )}
 
                     <button
-                      onClick={() => handleDeleteClick(torrent.id)}
+                      onClick={() => handleDeleteClick(torrent)}
                       className={`px-3 py-1.5 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-all ${
-                        confirmDeleteId === torrent.id
+                        confirmDeleteKey === cardKey
                           ? 'bg-red-600 hover:bg-red-500 text-white border border-red-500 animate-pulse'
                           : 'text-red-400 hover:text-red-300 bg-slate-800 hover:bg-slate-700 border border-slate-700'
                       }`}
-                      title="Delete torrent and downloaded files"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>{confirmDeleteId === torrent.id ? 'Confirm Delete?' : 'Delete'}</span>
+                      <span>{confirmDeleteKey === cardKey ? 'Confirm Delete?' : 'Delete'}</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Error Message */}
                 {torrent.error && (
                   <div className="p-3 rounded-xl bg-red-950/40 border border-red-900/60 text-xs font-mono text-red-300 flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
@@ -533,7 +614,6 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                   </div>
                 )}
 
-                {/* Head + Tail Piece Map for Active Video File */}
                 {activeVideoFile ? (
                   <div className="bg-slate-950/80 border border-slate-800/80 rounded-xl p-3.5 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
@@ -542,12 +622,12 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                         <span className="truncate">{activeVideoFile.name}</span>
                       </span>
                       <span className="text-slate-400">
-                        Priority Mode:{' '}
+                        Mode:{' '}
                         <strong className="text-cyan-300">
-                          {torrent.priorityMode === 'head-tail-sequential'
-                            ? 'First & Last → Sequential'
-                            : torrent.priorityMode === 'preview-only'
+                          {torrent.priorityMode === 'preview-only'
                             ? 'Preview Only'
+                            : torrent.priorityMode === 'head-tail-sequential'
+                            ? 'First & Last → Sequential'
                             : 'Full Torrent'}
                         </strong>
                       </span>
@@ -563,32 +643,28 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                     />
                   </div>
                 ) : (
-                  /* Metadata / Overall progress bar */
-                  <div className="space-y-1.5">
-                    <div className="h-2 bg-slate-950 border border-slate-800 rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-cyan-400 transition-all duration-300"
-                        style={{ width: `${Math.min(100, torrent.progress)}%` }}
-                      />
-                    </div>
+                  <div className="h-2 bg-slate-950 border border-slate-800 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-cyan-400 transition-all duration-300"
+                      style={{ width: `${Math.min(100, torrent.progress)}%` }}
+                    />
                   </div>
                 )}
 
-                {/* Expandable File List */}
                 {isExpanded && torrent.files.length > 0 && (
                   <div className="border-t border-slate-800 pt-3 space-y-2">
-                    <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 px-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400 px-1">
                       <span className="uppercase font-bold flex items-center gap-1.5">
                         <HardDrive className="w-3.5 h-3.5 text-cyan-400" /> Torrent Contents
                       </span>
                       <div className="flex items-center gap-2">
-                        {(['head-tail-sequential', 'preview-only', 'full'] as TorrentPriorityMode[]).map(
+                        {(['preview-only', 'head-tail-sequential', 'full'] as TorrentPriorityMode[]).map(
                           (m) => (
                             <button
                               key={m}
                               onClick={() =>
                                 onPrioritizeFile(
-                                  torrent.id,
+                                  torrent,
                                   torrent.activeVideoFileIndex ?? 0,
                                   m
                                 )
@@ -599,10 +675,10 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                                   : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
                               }`}
                             >
-                              {m === 'head-tail-sequential'
-                                ? 'Head+Tail→Seq'
-                                : m === 'preview-only'
+                              {m === 'preview-only'
                                 ? 'Preview'
+                                : m === 'head-tail-sequential'
+                                ? 'Head+Tail→Seq'
                                 : 'Full'}
                             </button>
                           )
@@ -613,8 +689,10 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                     <div className="space-y-1.5 max-h-80 overflow-y-auto pr-1">
                       {torrent.files.map((file) => {
                         const isSelectedPreview =
+                          previewTarget?.engine === torrent.engine &&
                           previewTarget?.torrentId === torrent.id &&
                           previewTarget?.fileIndex === file.index;
+                        const isSaving = savingKey === `${torrent.id}:${file.index}`;
                         return (
                           <div
                             key={file.index}
@@ -640,18 +718,9 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                                   <span>{formatBytes(file.length)}</span>
                                   <span className="text-cyan-400">{file.progress.toFixed(1)}%</span>
                                   {file.isVideo && (
-                                    <>
-                                      <span>
-                                        H:{file.headProgress.toFixed(0)}% / T:{file.tailProgress.toFixed(0)}%
-                                      </span>
-                                      <span
-                                        className={
-                                          file.browserNative ? 'text-emerald-400' : 'text-purple-300'
-                                        }
-                                      >
-                                        {file.browserNative ? 'Direct' : 'FFmpeg'}
-                                      </span>
-                                    </>
+                                    <span>
+                                      H:{file.headProgress.toFixed(0)}% / T:{file.tailProgress.toFixed(0)}%
+                                    </span>
                                   )}
                                 </div>
                               </div>
@@ -666,15 +735,29 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                                   <Play className="w-3 h-3 fill-slate-950" /> Play
                                 </button>
                               )}
-                              {file.progress >= 99.9 && (
-                                <a
-                                  href={`/api/torrent/${encodeURIComponent(torrent.infoHash)}/download/${file.index}`}
-                                  download={file.name}
-                                  className="px-2.5 py-1 text-[11px] font-bold text-emerald-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md flex items-center gap-1"
-                                >
-                                  <Download className="w-3 h-3" /> Save
-                                </a>
-                              )}
+                              {file.progress >= 99.9 &&
+                                (torrent.engine === 'server-relay' ? (
+                                  <a
+                                    href={`/api/torrent/${encodeURIComponent(torrent.infoHash)}/download/${file.index}`}
+                                    download={file.name}
+                                    className="px-2.5 py-1 text-[11px] font-bold text-emerald-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md flex items-center gap-1"
+                                  >
+                                    <Download className="w-3 h-3" /> Save
+                                  </a>
+                                ) : (
+                                  <button
+                                    onClick={() => handleBrowserSave(torrent.id, file.index)}
+                                    disabled={isSaving}
+                                    className="px-2.5 py-1 text-[11px] font-bold text-emerald-300 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 rounded-md flex items-center gap-1"
+                                  >
+                                    {isSaving ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Download className="w-3 h-3" />
+                                    )}
+                                    <span>Save</span>
+                                  </button>
+                                ))}
                             </div>
                           </div>
                         );

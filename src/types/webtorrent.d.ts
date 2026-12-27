@@ -15,11 +15,6 @@ declare module 'webtorrent' {
     getBuffer(cb: (err: Error | null, buf?: Buffer) => void): void;
   }
 
-  export interface TorrentBitfield {
-    get(index: number): boolean;
-    buffer: Uint8Array;
-  }
-
   export interface Torrent extends EventEmitter {
     infoHash: string;
     magnetURI: string;
@@ -28,7 +23,6 @@ declare module 'webtorrent' {
     files: TorrentFile[];
     pieces: Array<{ length: number } | null>;
     pieceLength: number;
-    lastPieceLength: number;
     length: number;
     downloaded: number;
     uploaded: number;
@@ -37,17 +31,15 @@ declare module 'webtorrent' {
     progress: number;
     ratio: number;
     numPeers: number;
-    timeRemaining: number;
     ready: boolean;
     done: boolean;
     paused: boolean;
     destroyed: boolean;
-    bitfield?: TorrentBitfield;
-    announce: string[];
+    bitfield?: { get(index: number): boolean };
     pause(): void;
     resume(): void;
     destroy(opts?: { destroyStore?: boolean }, cb?: (err?: Error | null) => void): void;
-    select(start: number, end: number, priority?: number | boolean, notify?: () => void): void;
+    select(start: number, end: number, priority?: number | boolean): void;
     deselect(start: number, end: number, priority?: number | boolean): void;
     critical(start: number, end: number): void;
   }
@@ -61,8 +53,6 @@ declare module 'webtorrent' {
 
   export interface ClientOptions {
     maxConns?: number;
-    peerId?: string | Buffer;
-    nodeId?: string | Buffer;
     dht?: boolean | Record<string, unknown>;
     tracker?: boolean | Record<string, unknown>;
     lsd?: boolean;
@@ -73,26 +63,13 @@ declare module 'webtorrent' {
   }
 
   export default class WebTorrent extends EventEmitter {
-    static VERSION: string;
     torrents: Torrent[];
-    downloadSpeed: number;
-    uploadSpeed: number;
-    progress: number;
-    ratio: number;
-    peerId: string;
-    destroyed: boolean;
     constructor(opts?: ClientOptions);
     add(
       torrentId: string | Buffer,
       opts?: TorrentOptions,
       ontorrent?: (torrent: Torrent) => void
     ): Torrent;
-    get(torrentId: string | Torrent): Torrent | null;
-    remove(
-      torrentId: string | Torrent,
-      opts?: { destroyStore?: boolean },
-      cb?: (err?: Error | null) => void
-    ): void;
     destroy(cb?: (err?: Error | null) => void): void;
   }
 }

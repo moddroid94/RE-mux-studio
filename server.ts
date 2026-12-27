@@ -18,7 +18,7 @@ import {
   parseHeaders,
 } from './src/utils/commandGenerator.js';
 import { parseStreamManifest } from './src/utils/manifestParser.js';
-import { TorrentManager, validateTorrentBuffer } from './server/torrentManager.js';
+import { TorrentRelay, validateTorrentBuffer } from './server/torrentRelay.js';
 
 interface ActiveJobInternal {
   job: DownloadJob;
@@ -133,7 +133,6 @@ const HAS_FFPROBE = checkSystemBinary('ffprobe');
 
 console.log(`[RE-Mux System Check] N_m3u8DL-RE Binary: ${HAS_NM3U8DL ? 'INSTALLED' : 'NOT FOUND (Web fallback)'}`);
 console.log(`[RE-Mux System Check] FFmpeg Binary: ${HAS_FFMPEG ? 'INSTALLED' : 'NOT FOUND (Web fallback)'}`);
-console.log(`[RE-Mux System Check] FFprobe Binary: ${HAS_FFPROBE ? 'INSTALLED' : 'NOT FOUND (Limited probing)'}`);
 
 /* =========================================================================
    PACED EVENT BROADCASTER (Strict minimum 1000ms delay between pushes)
@@ -946,15 +945,14 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  const torrentManager = new TorrentManager({
+  // Lazy TCP/UDP relay: allocates zero sockets/DHT until a relay torrent is added
+  const torrentRelay = new TorrentRelay({
     downloadsDir: DOWNLOADS_DIR,
-    serverPort: PORT,
-    hasFfmpeg: HAS_FFMPEG,
     hasFfprobe: HAS_FFPROBE,
     adjustPermissions: adjustFilePermissionsAndOwnership,
   });
 
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json());
 
   // Serve downloads directly
   app.get('/downloads/:filename', (req: Request, res: Response) => {
@@ -973,9 +971,7 @@ async function startServer() {
     return res.json({
       hasNm3u8dl: HAS_NM3U8DL,
       hasFfmpeg: HAS_FFMPEG,
-      hasFfprobe: HAS_FFPROBE,
       downloadsDir: DOWNLOADS_DIR,
-      torrentsDir: torrentManager.getTorrentsDir(),
       isDocker: fs.existsSync('/.dockerenv'),
     });
   });
@@ -1220,11 +1216,9 @@ async function startServer() {
     return res.json({ success: true, deletedJobId: jobId });
   });
 
-  /* =========================================================================
-     TORRENT DOWNLOADER & HEAD+TAIL PRIORITY WEB PLAYER API
-     ========================================================================= */
+  // Lightweight TCP/UDP Torrent Relay (zero transcoding, 2 MB clamped HTTP 206 streaming)
   app.get('/api/torrent/jobs', (_req: Request, res: Response) => {
-    return res.json({ success: true, torrents: torrentManager.getAllJobs() });
+    return res.json({ success: true, torrents: torrentRelay.getAllJobs() });
   });
 
   app.get('/api/torrent/events', (_req: Request, res: Response) => {
@@ -1233,17 +1227,15 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
 
-    const sendTorrents = (torrents = torrentManager.getAllJobs()) => {
+    const send = (torrents = torrentRelay.getAllJobs()) => {
       if (res.writableEnded || res.closed) return;
       res.write(`data: ${JSON.stringify({ torrents })}\n\n`);
     };
 
-    sendTorrents();
+    send();
 
-    const listener = (torrents: ReturnType<TorrentManager['getAllJobs']>) => {
-      sendTorrents(torrents);
-    };
-    torrentManager.on('update', listener);
+    const listener = (torrents: ReturnType<TorrentRelay['getAllJobs']>) => send(torrents);
+    torrentRelay.on('update', listener);
 
     const heartbeat = setInterval(() => {
       if (res.writableEnded || res.closed) {
@@ -1254,21 +1246,18 @@ async function startServer() {
     }, 15000);
 
     res.on('close', () => {
-      torrentManager.off('update', listener);
+      torrentRelay.off('update', listener);
       clearInterval(heartbeat);
     });
   });
 
-  app.post('/api/torrent/add', (req: Request, res: Response) => {
+  app.post('/api/torrent/add', express.json({ limit: '7mb' }), (req: Request, res: Response) => {
     try {
       const { magnet, torrentBase64, fileName, priorityMode } = req.body || {};
 
       if (typeof magnet === 'string' && magnet.trim()) {
-        const job = torrentManager.addTorrent({
-          magnet: magnet.trim(),
-          priorityMode,
-        });
-        return res.json({ success: true, torrent: job });
+        const torrent = torrentRelay.addTorrent({ magnet: magnet.trim(), priorityMode });
+        return res.json({ success: true, torrent });
       }
 
       if (typeof torrentBase64 === 'string' && torrentBase64.trim()) {
@@ -1278,17 +1267,15 @@ async function startServer() {
             error: 'Invalid .torrent file (must be a valid bencoded file under 5 MB).',
           });
         }
-        const job = torrentManager.addTorrent({
+        const torrent = torrentRelay.addTorrent({
           torrentBuffer: buf,
           fileName: typeof fileName === 'string' ? fileName : undefined,
           priorityMode,
         });
-        return res.json({ success: true, torrent: job });
+        return res.json({ success: true, torrent });
       }
 
-      return res.status(400).json({
-        error: 'Provide either a valid magnet URI or a .torrent file.',
-      });
+      return res.status(400).json({ error: 'Provide a magnet URI or .torrent file.' });
     } catch (err: any) {
       return res.status(400).json({ error: err?.message || 'Failed to add torrent.' });
     }
@@ -1296,12 +1283,11 @@ async function startServer() {
 
   app.post('/api/torrent/:id/prioritize', (req: Request, res: Response) => {
     try {
-      const { fileIndex, mode } = req.body || {};
-      const parsedIdx = Number(fileIndex);
+      const parsedIdx = Number(req.body?.fileIndex);
       if (!Number.isInteger(parsedIdx) || parsedIdx < 0) {
-        return res.status(400).json({ error: 'Valid fileIndex integer is required.' });
+        return res.status(400).json({ error: 'Valid fileIndex integer required.' });
       }
-      const updated = torrentManager.prioritizeFile(req.params.id, parsedIdx, mode);
+      const updated = torrentRelay.prioritizeFile(req.params.id, parsedIdx, req.body?.mode);
       if (!updated) {
         return res.status(404).json({ error: 'Torrent not found or metadata not ready.' });
       }
@@ -1312,48 +1298,32 @@ async function startServer() {
   });
 
   app.post('/api/torrent/:id/control', (req: Request, res: Response) => {
-    const { action } = req.body || {};
+    const action = req.body?.action;
     if (action !== 'pause' && action !== 'resume') {
       return res.status(400).json({ error: 'Action must be "pause" or "resume".' });
     }
-    const updated = torrentManager.controlTorrent(req.params.id, action);
-    if (!updated) {
-      return res.status(404).json({ error: 'Torrent not found.' });
-    }
+    const updated = torrentRelay.controlTorrent(req.params.id, action);
+    if (!updated) return res.status(404).json({ error: 'Torrent not found.' });
     return res.json({ success: true, torrent: updated });
   });
 
   app.post('/api/torrent/:id/delete', async (req: Request, res: Response) => {
     const deleteFiles = req.body?.deleteFiles !== false;
-    const deleted = await torrentManager.deleteTorrent(req.params.id, deleteFiles);
-    if (!deleted) {
-      return res.status(404).json({ error: 'Torrent not found.' });
-    }
-    return res.json({ success: true, deletedId: req.params.id });
-  });
-
-  app.delete('/api/torrent/:id', async (req: Request, res: Response) => {
-    const deleteFiles = req.query.deleteFiles !== 'false';
-    const deleted = await torrentManager.deleteTorrent(req.params.id, deleteFiles);
-    if (!deleted) {
-      return res.status(404).json({ error: 'Torrent not found.' });
-    }
+    const deleted = await torrentRelay.deleteTorrent(req.params.id, deleteFiles);
+    if (!deleted) return res.status(404).json({ error: 'Torrent not found.' });
     return res.json({ success: true, deletedId: req.params.id });
   });
 
   app.head('/api/torrent/:id/stream/:fileIndex', (req: Request, res: Response) => {
-    const fileIndex = parseInt(req.params.fileIndex, 10);
-    torrentManager.streamFile(req, res, req.params.id, fileIndex);
+    torrentRelay.streamFile(req, res, req.params.id, parseInt(req.params.fileIndex, 10));
   });
 
   app.get('/api/torrent/:id/stream/:fileIndex', (req: Request, res: Response) => {
-    const fileIndex = parseInt(req.params.fileIndex, 10);
-    torrentManager.streamFile(req, res, req.params.id, fileIndex);
+    torrentRelay.streamFile(req, res, req.params.id, parseInt(req.params.fileIndex, 10));
   });
 
   app.get('/api/torrent/:id/download/:fileIndex', (req: Request, res: Response) => {
-    const fileIndex = parseInt(req.params.fileIndex, 10);
-    torrentManager.downloadCompletedFile(req, res, req.params.id, fileIndex);
+    torrentRelay.downloadFile(req, res, req.params.id, parseInt(req.params.fileIndex, 10));
   });
 
   // HLS/DASH proxy
@@ -1406,16 +1376,12 @@ async function startServer() {
     });
   }
 
-  const server = app.listen(PORT, () => {
-    const addr = server.address();
-    if (addr && typeof addr === 'object' && 'port' in addr) {
-      torrentManager.setServerPort(addr.port);
-    }
+  app.listen(PORT, () => {
     console.log(`RE-Mux Studio server active on http://localhost:${PORT}`);
   });
 
   const handleShutdown = () => {
-    torrentManager.destroy();
+    torrentRelay.destroy();
     process.exit(0);
   };
   process.once('SIGINT', handleShutdown);
