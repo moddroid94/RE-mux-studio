@@ -1016,6 +1016,8 @@ export class TorrentRelay extends EventEmitter {
               durationSeconds: probe?.durationSeconds,
               resolution: probe?.width && probe?.height ? `${probe.width}x${probe.height}` : undefined,
               codecHint: [probe?.videoCodec, probe?.audioCodec].filter(Boolean).join(' / ') || undefined,
+              videoCodec: probe?.videoCodec,
+              audioCodec: probe?.audioCodec,
               firstPiece: bounds.firstPiece,
               lastPiece: bounds.lastPiece,
               totalPieces: bounds.totalPieces,

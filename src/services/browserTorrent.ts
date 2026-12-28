@@ -78,6 +78,10 @@ interface BrowserTorrentFile {
     cb?: (err: Error | null, elem?: HTMLVideoElement) => void
   ): void;
   getBlobURL(cb: (err: Error | null, url?: string) => void): void;
+  createReadStream(opts?: { start?: number; end?: number }): {
+    on(event: string, listener: (...args: any[]) => void): any;
+    destroy?: () => void;
+  };
 }
 
 interface BrowserTorrentInstance {
@@ -844,6 +848,93 @@ class BrowserTorrentService {
             URL.revokeObjectURL(url);
           } catch {}
         }
+      });
+    });
+  }
+
+  /**
+   * Reads a byte range [start, end] (inclusive) from a browser-p2p torrent file
+   * via WebTorrent's streaming API so WASM remuxing can play progressively while downloading.
+   */
+  public readFileRange(
+    id: string,
+    fileIndex: number,
+    start: number,
+    end: number,
+    signal?: AbortSignal
+  ): Promise<Uint8Array> {
+    const entry = this.findEntry(id);
+    const file = entry?.torrent?.ready ? entry.torrent.files[fileIndex] : null;
+    if (!entry || !file) {
+      return Promise.reject(new Error('Torrent file is not ready yet.'));
+    }
+    const clampedStart = Math.max(0, Math.floor(start));
+    const clampedEnd = Math.min(Math.max(0, file.length - 1), Math.floor(end));
+    if (clampedEnd < clampedStart) {
+      return Promise.resolve(new Uint8Array(0));
+    }
+
+    // Prioritize pieces covering this range immediately
+    if (file.length > 0) {
+      this.prioritizeSeek(id, fileIndex, clampedStart / file.length);
+    }
+
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Read aborted', 'AbortError'));
+        return;
+      }
+
+      const chunks: Uint8Array[] = [];
+      let totalLen = 0;
+      let settled = false;
+
+      const stream = file.createReadStream({ start: clampedStart, end: clampedEnd });
+
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+        try {
+          stream.destroy?.();
+        } catch {}
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new DOMException('Read aborted', 'AbortError'));
+      };
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      stream.on('data', (chunk: Uint8Array | ArrayBuffer) => {
+        if (settled) return;
+        const view =
+          chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+        const copy = new Uint8Array(view.byteLength);
+        copy.set(view);
+        chunks.push(copy);
+        totalLen += copy.byteLength;
+      });
+
+      stream.on('end', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const merged = new Uint8Array(totalLen);
+        let off = 0;
+        for (const c of chunks) {
+          merged.set(c, off);
+          off += c.byteLength;
+        }
+        resolve(merged);
+      });
+
+      stream.on('error', (err: any) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err || 'Stream read error')));
       });
     });
   }

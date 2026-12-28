@@ -26,6 +26,8 @@ export interface TorrentFileInfo {
   durationSeconds?: number;
   resolution?: string;
   codecHint?: string;
+  videoCodec?: string;
+  audioCodec?: string;
   firstPiece: number;
   lastPiece: number;
   totalPieces: number;
