@@ -1,16 +1,17 @@
-version: '3.8'
-
+version: "3.8"
 services:
   remux-studio:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: dockerfile
+    pull_policy: build
     container_name: remux-studio
     ports:
-      - "3000:3000"
+      - 3000:3000
     volumes:
-      - ./downloads:/app/downloads
+      - /srv/data/remux/downloads:/app/downloads
     restart: unless-stopped
     environment:
       - PORT=3000
       - NODE_ENV=production
+networks: {}

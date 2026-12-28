@@ -1351,6 +1351,53 @@ async function startServer() {
     }
   });
 
+  // Explicitly serve self-hosted browser runtime assets (FFmpeg WASM + WebTorrent bundle)
+  // with exact MIME types and fallback straight to node_modules so SPA HTML is never served for .wasm files.
+  const FFMPEG_ASSET_MIME: Record<string, string> = {
+    'ffmpeg-core.js': 'text/javascript; charset=utf-8',
+    'ffmpeg-core.wasm': 'application/wasm',
+  };
+
+  app.get('/ffmpeg/:filename', (req: Request, res: Response) => {
+    const filename = path.basename(req.params.filename || '');
+    const mime = FFMPEG_ASSET_MIME[filename];
+    if (!mime) {
+      return res.status(404).type('text/plain').send('FFmpeg asset not found.');
+    }
+
+    const candidates = [
+      path.resolve('./dist/ffmpeg', filename),
+      path.resolve('./public/ffmpeg', filename),
+      path.resolve('./node_modules/@ffmpeg/core/dist/esm', filename),
+    ];
+
+    const resolved = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (!resolved) {
+      return res.status(404).type('text/plain').send(`FFmpeg asset missing: ${filename}`);
+    }
+
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.sendFile(resolved);
+  });
+
+  app.get('/webtorrent.min.js', (_req: Request, res: Response) => {
+    const candidates = [
+      path.resolve('./dist/webtorrent.min.js'),
+      path.resolve('./public/webtorrent.min.js'),
+      path.resolve('./node_modules/webtorrent/webtorrent.min.js'),
+    ];
+    const resolved = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (!resolved) {
+      return res.status(404).type('text/plain').send('webtorrent.min.js not found.');
+    }
+    res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.sendFile(resolved);
+  });
+
   // Vite development middleware or static production serve
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1361,6 +1408,9 @@ async function startServer() {
     app.use('*', async (req, res, next) => {
       try {
         const url = req.originalUrl;
+        if (url.startsWith('/ffmpeg/') || url.split('?')[0].endsWith('.wasm')) {
+          return res.status(404).type('text/plain').send('Asset not found.');
+        }
         let template = await fs.promises.readFile(path.resolve('./index.html'), 'utf-8');
         template = await vite.transformIndexHtml(url, template);
         res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
@@ -1371,7 +1421,11 @@ async function startServer() {
     });
   } else {
     app.use(express.static(path.resolve('./dist')));
-    app.use('*', (_req, res) => {
+    app.use('*', (req, res) => {
+      const cleanPath = (req.originalUrl || '').split('?')[0];
+      if (cleanPath.startsWith('/ffmpeg/') || cleanPath.endsWith('.wasm')) {
+        return res.status(404).type('text/plain').send('Asset not found.');
+      }
       res.sendFile(path.resolve('./dist/index.html'));
     });
   }

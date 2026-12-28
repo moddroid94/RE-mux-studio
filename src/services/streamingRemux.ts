@@ -70,8 +70,9 @@ function shouldStartInTranscodeMode(file: TorrentFileInfo, forceTranscode?: bool
   if (forceTranscode) return true;
   const vCodec = (file.videoCodec || '').toLowerCase();
   if (!vCodec) return false;
-  // Fast Remux copies H.264/VP8/VP9/AV1 video (if MSE supports it) and transcodes only audio to AAC
-  return !['h264', 'avc1'].includes(vCodec);
+  // Fast Remux copies browser-capable video (H.264/AV1/VP9/VP8) and converts only audio to AAC;
+  // MediaSource.isTypeSupported() auto-falls back to H.264 transcode if the client rejects it.
+  return !['h264', 'avc1', 'av1', 'av01', 'vp9', 'vp8'].includes(vCodec);
 }
 
 // ---------- EBML / Matroska parser ----------
@@ -455,7 +456,18 @@ function splitAndInspectFmp4(data: Uint8Array): SplitFmp4 | null {
     codecs.push('vp09.00.10.08');
     hasVideo = true;
   } else if (findAsciiSeq(initSegment, 'av1C', 0, initEnd) !== -1) {
-    codecs.push('av01.0.05M.08');
+    const av1CIdx = findAsciiSeq(initSegment, 'av1C', 0, initEnd);
+    if (av1CIdx + 7 < initEnd) {
+      const b1 = initSegment[av1CIdx + 5];
+      const b2 = initSegment[av1CIdx + 6];
+      const profile = (b1 >> 5) & 0x07;
+      const level = String(b1 & 0x1f).padStart(2, '0');
+      const tier = (b2 & 0x80) !== 0 ? 'H' : 'M';
+      const bitDepth = (b2 & 0x40) !== 0 ? ((b2 & 0x20) !== 0 ? '12' : '10') : '08';
+      codecs.push(`av01.${profile}.${level}${tier}.${bitDepth}`);
+    } else {
+      codecs.push('av01.0.08M.08');
+    }
     hasVideo = true;
   }
 
