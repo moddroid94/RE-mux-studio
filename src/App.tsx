@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AppTab, Navbar } from './components/Navbar';
 import { StreamAnalyzer } from './components/StreamAnalyzer';
 import { StreamPlayer } from './components/StreamPlayer';
@@ -26,6 +26,9 @@ import {
   buildDownloadJobPlan,
 } from './utils/commandGenerator';
 import {
+  BUILTIN_PRESETS,
+  fetchServerSettings,
+  persistServerSettings,
   loadSavedPresets,
   savePresets,
   getSavedSelectedPresetId,
@@ -40,11 +43,13 @@ export default function App() {
   const [streamUrl, setStreamUrl] = useState<string>('');
   const [analysis, setAnalysis] = useState<ManifestAnalysis | null>(null);
 
-  // Persistent Presets State
+  // Persistent Presets State (backed by server JSON file, cached in localStorage)
   const [presets, setPresets] = useState<Preset[]>(() => loadSavedPresets());
   const [selectedPresetId, setSelectedPresetId] = useState<string>(() =>
     getSavedSelectedPresetId(loadSavedPresets())
   );
+  const [settingsPath, setSettingsPath] = useState<string>('data/settings.json');
+  const configPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Persistent Command Configuration State
   const [commandConfig, setCommandConfig] = useState<CommandConfig>(() =>
@@ -83,18 +88,67 @@ export default function App() {
   const activePreset =
     presets.find((p) => p.id === selectedPresetId) || presets[0];
 
-  // Helper to update command config and persist to localStorage
+  // Load authoritative presets/settings from server JSON file on mount
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const serverData = await fetchServerSettings();
+      if (!active || !serverData) return;
+
+      const { settings, settingsPath: resolvedPath } = serverData;
+      setSettingsPath(resolvedPath);
+
+      const builtinIds = new Set(BUILTIN_PRESETS.map((p) => p.id));
+      const localPresets = loadSavedPresets();
+      const serverIds = new Set(settings.presets.map((p) => p.id));
+
+      // One-time non-destructive migration of any custom localStorage presets not yet in settings.json
+      const missingCustom = localPresets.filter(
+        (p) => !builtinIds.has(p.id) && !serverIds.has(p.id)
+      );
+
+      let finalSettings = settings;
+      if (missingCustom.length > 0) {
+        const mergedPresets = [...settings.presets, ...missingCustom];
+        const saved = await persistServerSettings({ presets: mergedPresets });
+        if (saved && active) finalSettings = saved.settings;
+      }
+
+      if (!active) return;
+      setPresets(finalSettings.presets);
+      setSelectedPresetId(finalSettings.selectedPresetId);
+      setCommandConfig(finalSettings.commandConfig);
+      savePresets(finalSettings.presets);
+      saveSelectedPresetId(finalSettings.selectedPresetId);
+      saveCommandConfig(finalSettings.commandConfig);
+    })();
+
+    return () => {
+      active = false;
+      if (configPersistTimerRef.current) clearTimeout(configPersistTimerRef.current);
+    };
+  }, []);
+
+  const schedulePersistCommandConfig = (nextConfig: CommandConfig) => {
+    if (configPersistTimerRef.current) clearTimeout(configPersistTimerRef.current);
+    configPersistTimerRef.current = setTimeout(() => {
+      void persistServerSettings({ commandConfig: nextConfig });
+    }, 400);
+  };
+
+  // Helper to update command config and persist to JSON file + localStorage cache
   const handleUpdateCommandConfig: React.Dispatch<
     React.SetStateAction<CommandConfig>
   > = (action) => {
     setCommandConfig((prev) => {
       const next = typeof action === 'function' ? action(prev) : action;
       saveCommandConfig(next);
+      schedulePersistCommandConfig(next);
       return next;
     });
   };
 
-  // Select Preset Handler (syncs config, selections, and localStorage)
+  // Select Preset Handler (syncs config, selections, localStorage cache, and settings.json)
   const handleSelectPreset = (presetId: string) => {
     const target = presets.find((p) => p.id === presetId);
     if (!target) return;
@@ -102,12 +156,11 @@ export default function App() {
     setSelectedPresetId(presetId);
     saveSelectedPresetId(presetId);
 
+    let nextConfig = commandConfig;
     if (target.config) {
-      setCommandConfig((prev) => {
-        const next = { ...prev, ...target.config };
-        saveCommandConfig(next);
-        return next;
-      });
+      nextConfig = { ...commandConfig, ...target.config };
+      setCommandConfig(nextConfig);
+      saveCommandConfig(nextConfig);
     }
 
     if (target.selections) {
@@ -116,32 +169,100 @@ export default function App() {
         ...target.selections,
       }));
     }
+
+    void persistServerSettings({
+      selectedPresetId: presetId,
+      commandConfig: nextConfig,
+    });
   };
 
   // Save Preset Handler (create or update)
   const handleSavePreset = (presetToSave: Preset) => {
-    setPresets((prev) => {
-      const exists = prev.some((p) => p.id === presetToSave.id);
-      const updated = exists
-        ? prev.map((p) => (p.id === presetToSave.id ? presetToSave : p))
-        : [presetToSave, ...prev];
-      savePresets(updated);
-      return updated;
-    });
+    const exists = presets.some((p) => p.id === presetToSave.id);
+    const updatedPresets = exists
+      ? presets.map((p) => (p.id === presetToSave.id ? presetToSave : p))
+      : [presetToSave, ...presets];
 
-    handleSelectPreset(presetToSave.id);
+    setPresets(updatedPresets);
+    savePresets(updatedPresets);
+
+    const nextConfig = presetToSave.config
+      ? { ...commandConfig, ...presetToSave.config }
+      : commandConfig;
+
+    setSelectedPresetId(presetToSave.id);
+    saveSelectedPresetId(presetToSave.id);
+    if (presetToSave.config) {
+      setCommandConfig(nextConfig);
+      saveCommandConfig(nextConfig);
+    }
+    if (presetToSave.selections) {
+      setSelections((prev) => ({ ...prev, ...presetToSave.selections }));
+    }
+
+    void persistServerSettings({
+      presets: updatedPresets,
+      selectedPresetId: presetToSave.id,
+      commandConfig: nextConfig,
+    });
   };
 
   // Delete Preset Handler
   const handleDeletePreset = (presetId: string) => {
-    setPresets((prev) => {
-      const updated = prev.filter((p) => p.id !== presetId);
-      savePresets(updated);
-      if (selectedPresetId === presetId && updated.length > 0) {
-        handleSelectPreset(updated[0].id);
-      }
-      return updated;
+    const updatedPresets = presets.filter((p) => p.id !== presetId);
+    setPresets(updatedPresets);
+    savePresets(updatedPresets);
+
+    let nextSelectedId = selectedPresetId;
+    let nextConfig = commandConfig;
+    if (selectedPresetId === presetId && updatedPresets.length > 0) {
+      nextSelectedId = updatedPresets[0].id;
+      nextConfig = { ...commandConfig, ...updatedPresets[0].config };
+      setSelectedPresetId(nextSelectedId);
+      saveSelectedPresetId(nextSelectedId);
+      setCommandConfig(nextConfig);
+      saveCommandConfig(nextConfig);
+    }
+
+    void persistServerSettings({
+      presets: updatedPresets,
+      selectedPresetId: nextSelectedId,
+      commandConfig: nextConfig,
     });
+  };
+
+  // Import Settings JSON Handler (merges imported custom presets non-destructively)
+  const handleImportSettings = async (raw: {
+    presets?: Preset[];
+    selectedPresetId?: string;
+    commandConfig?: Partial<CommandConfig>;
+  }): Promise<boolean> => {
+    const incomingPresets = Array.isArray(raw.presets) ? raw.presets : [];
+    const mergedMap = new Map<string, Preset>();
+    presets.forEach((p) => mergedMap.set(p.id, p));
+    incomingPresets.forEach((p) => {
+      if (p && typeof p.id === 'string' && typeof p.name === 'string') {
+        mergedMap.set(p.id, p);
+      }
+    });
+    const mergedPresets = Array.from(mergedMap.values());
+    const nextConfig = raw.commandConfig
+      ? { ...commandConfig, ...raw.commandConfig }
+      : commandConfig;
+    const saved = await persistServerSettings({
+      presets: mergedPresets,
+      selectedPresetId: raw.selectedPresetId || selectedPresetId,
+      commandConfig: nextConfig,
+    });
+    if (!saved) return false;
+    setPresets(saved.settings.presets);
+    setSelectedPresetId(saved.settings.selectedPresetId);
+    setCommandConfig(saved.settings.commandConfig);
+    setSettingsPath(saved.settingsPath);
+    savePresets(saved.settings.presets);
+    saveSelectedPresetId(saved.settings.selectedPresetId);
+    saveCommandConfig(saved.settings.commandConfig);
+    return true;
   };
 
   // Stable Single EventSource SSE Stream for all active jobs
@@ -378,6 +499,30 @@ export default function App() {
     } catch {}
   };
 
+  const handleSelectTorrentFiles = async (
+    torrent: TorrentJob,
+    fileIndices: number[],
+    mode?: TorrentPriorityMode
+  ) => {
+    if (torrent.engine === 'browser-p2p') {
+      browserTorrent.selectFiles(torrent.id, fileIndices, mode);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/torrent/${encodeURIComponent(torrent.id)}/select-files`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIndices, mode }),
+      });
+      const data = await res.json();
+      if (data.success && data.torrent) {
+        setServerTorrents((prev) =>
+          prev.map((t) => (t.id === torrent.id ? data.torrent : t))
+        );
+      }
+    } catch {}
+  };
+
   const handleControlTorrent = async (
     torrent: TorrentJob,
     action: 'pause' | 'resume'
@@ -472,7 +617,10 @@ export default function App() {
             selectedPresetId={selectedPresetId}
             onSelectPreset={handleSelectPreset}
             onStartDownload={() => handleStartDownload()}
-            onPreviewInPlayer={() => setActiveTab('player')}
+            onPreviewInPlayer={() => {
+              setPlayerSourceMode('stream');
+              setActiveTab('player');
+            }}
             onGoToBuilder={() => setActiveTab('builder')}
             onGoToPresets={() => setActiveTab('history')}
           />
@@ -508,6 +656,7 @@ export default function App() {
                 streamUrl={streamUrl}
                 analysis={analysis}
                 selections={selections}
+                headers={commandConfig.headers}
                 onStartDownload={() => handleStartDownload()}
               />
             ) : selectedPlayerTorrent && selectedPlayerTorrentFile ? (
@@ -564,6 +713,7 @@ export default function App() {
             onAddMagnet={handleAddMagnet}
             onAddTorrentFile={handleAddTorrentFile}
             onPrioritizeFile={handlePrioritizeTorrentFile}
+            onSelectFiles={handleSelectTorrentFiles}
             onControlTorrent={handleControlTorrent}
             onDeleteTorrent={handleDeleteTorrent}
           />
@@ -579,6 +729,8 @@ export default function App() {
             onSavePreset={handleSavePreset}
             onDeletePreset={handleDeletePreset}
             jobs={jobs}
+            settingsPath={settingsPath}
+            onImportSettings={handleImportSettings}
           />
         )}
       </main>

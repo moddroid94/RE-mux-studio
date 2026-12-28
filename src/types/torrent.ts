@@ -23,6 +23,7 @@ export interface TorrentFileInfo {
   mimeType: string;
   extension: string;
   browserNative: boolean;
+  selected?: boolean;
   durationSeconds?: number;
   resolution?: string;
   codecHint?: string;
@@ -68,6 +69,10 @@ export interface TorrentJob {
   pieceLength: number;
   totalPieces: number;
   files: TorrentFileInfo[];
+  selectedFileIndices: number[];
+  selectedBytes: number;
+  selectedProgress: number;
+  seedingStopped?: boolean;
   activeVideoFileIndex: number | null;
   headTailReady: boolean;
   headProgress: number;

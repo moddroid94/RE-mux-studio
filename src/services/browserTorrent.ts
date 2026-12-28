@@ -139,8 +139,10 @@ interface ManagedEntry {
   torrent: BrowserTorrentInstance | null;
   priorityMode: TorrentPriorityMode;
   activeVideoFileIndex: number | null;
+  selectedFileIndices: Set<number>;
   seekPieceCursor: number | null;
   paused: boolean;
+  completedStopped: boolean;
   error?: string;
   createdAt: string;
   fileBounds: Map<number, FilePieceBounds>;
@@ -352,8 +354,10 @@ class BrowserTorrentService {
       torrent: null,
       priorityMode: mode,
       activeVideoFileIndex: null,
+      selectedFileIndices: new Set(),
       seekPieceCursor: null,
       paused: false,
+      completedStopped: false,
       createdAt: new Date().toISOString(),
       fileBounds: new Map(),
       lastRangeKey: null,
@@ -412,7 +416,7 @@ class BrowserTorrentService {
     });
 
     torrent.on('done', () => {
-      this.applyPriority(entry, true);
+      this.stopSeeding(entry);
       this.emit();
     });
 
@@ -443,7 +447,18 @@ class BrowserTorrentService {
     });
 
     entry.activeVideoFileIndex = bestVideoIdx;
-    this.applyPriority(entry, true);
+    entry.selectedFileIndices.clear();
+    if (entry.priorityMode === 'full' || bestVideoIdx === null) {
+      torrent.files.forEach((_f, idx) => entry.selectedFileIndices.add(idx));
+    } else {
+      entry.selectedFileIndices.add(bestVideoIdx);
+    }
+
+    if (this.areSelectedFilesComplete(entry)) {
+      this.stopSeeding(entry);
+    } else {
+      this.applyPriority(entry, true);
+    }
     this.emit();
   }
 
@@ -514,10 +529,49 @@ class BrowserTorrentService {
     };
   }
 
+  private isFileComplete(entry: ManagedEntry, fileIdx: number): boolean {
+    const torrent = entry.torrent;
+    const file = torrent?.files[fileIdx];
+    if (!torrent || !file) return false;
+    if (file.progress >= 0.9999) return true;
+    const bounds = entry.fileBounds.get(fileIdx);
+    if (!bounds) return false;
+    for (let p = bounds.firstPiece; p <= bounds.lastPiece; p++) {
+      if (!this.isPieceDone(torrent, p)) return false;
+    }
+    return true;
+  }
+
+  private areSelectedFilesComplete(entry: ManagedEntry): boolean {
+    const torrent = entry.torrent;
+    if (!torrent || !torrent.ready) return false;
+    if (entry.selectedFileIndices.size === 0) return false;
+    for (const idx of entry.selectedFileIndices) {
+      if (!torrent.files[idx]) continue;
+      if (!this.isFileComplete(entry, idx)) return false;
+    }
+    return true;
+  }
+
+  private stopSeeding(entry: ManagedEntry): void {
+    entry.paused = true;
+    entry.completedStopped = true;
+    entry.lastRangeKey = 'stopped-complete';
+    const torrent = entry.torrent;
+    if (torrent && !torrent.destroyed) {
+      try {
+        if (torrent.ready && torrent.pieces.length > 0) {
+          torrent.deselect(0, torrent.pieces.length - 1, false);
+        }
+        torrent.pause();
+      } catch {}
+    }
+  }
+
   /**
    * Strict First + Last Parts First piece scheduler inside the browser:
-   * - Phase 1: Download ONLY head pieces + tail pieces at max priority (100) + critical.
-   * - Phase 2: Once head & tail hit 100%, unlock timeline & stream sequentially from cursor.
+   * - Never downloads unselected files.
+   * - Stops seeding immediately once all selected files finish downloading.
    */
   private applyPriority(entry: ManagedEntry, force = false): void {
     const torrent = entry.torrent;
@@ -526,49 +580,89 @@ class BrowserTorrentService {
     const totalPieces = torrent.pieces.length;
     if (totalPieces <= 0) return;
 
-    if (entry.activeVideoFileIndex === null || !torrent.files[entry.activeVideoFileIndex]) {
-      if (force) torrent.select(0, totalPieces - 1, 1);
-      return;
-    }
-
-    const fileIdx = entry.activeVideoFileIndex;
-    const bounds = entry.fileBounds.get(fileIdx);
-    if (!bounds) return;
-
-    const head = this.rangeStats(torrent, bounds.headStartPiece, bounds.headEndPiece);
-    const tail = this.rangeStats(torrent, bounds.tailStartPiece, bounds.tailEndPiece);
-    const headTailReady = head.pct >= 100 && tail.pct >= 100;
-
-    if (!headTailReady) {
-      const key = `ht:${fileIdx}:${bounds.headStartPiece}-${bounds.headEndPiece}:${bounds.tailStartPiece}-${bounds.tailEndPiece}`;
-      if (force || entry.lastRangeKey !== key) {
-        try {
-          torrent.deselect(0, totalPieces - 1, false);
-        } catch {}
-
-        if (head.pct < 100) {
-          torrent.select(bounds.headStartPiece, bounds.headEndPiece, 100);
-          torrent.critical(bounds.headStartPiece, bounds.headEndPiece);
-        } else {
-          torrent.select(bounds.headStartPiece, bounds.headEndPiece, 10);
-        }
-
-        if (bounds.tailStartPiece <= bounds.tailEndPiece && tail.pct < 100) {
-          torrent.select(bounds.tailStartPiece, bounds.tailEndPiece, 100);
-          torrent.critical(bounds.tailStartPiece, bounds.tailEndPiece);
-        }
-
-        entry.lastRangeKey = key;
+    if (entry.selectedFileIndices.size === 0) {
+      if (force || entry.lastRangeKey !== 'none') {
+        try { torrent.deselect(0, totalPieces - 1, false); } catch {}
+        entry.lastRangeKey = 'none';
       }
       return;
     }
 
+    if (this.areSelectedFilesComplete(entry)) {
+      this.stopSeeding(entry);
+      return;
+    }
+
+    let primaryIdx: number | null =
+      entry.activeVideoFileIndex !== null &&
+      entry.selectedFileIndices.has(entry.activeVideoFileIndex) &&
+      torrent.files[entry.activeVideoFileIndex]
+        ? entry.activeVideoFileIndex
+        : null;
+
+    if (primaryIdx === null) {
+      for (const idx of entry.selectedFileIndices) {
+        if (torrent.files[idx] && !this.isFileComplete(entry, idx)) {
+          primaryIdx = idx;
+          break;
+        }
+      }
+      if (primaryIdx !== null) entry.activeVideoFileIndex = primaryIdx;
+    } else if (this.isFileComplete(entry, primaryIdx)) {
+      for (const idx of entry.selectedFileIndices) {
+        if (idx !== primaryIdx && torrent.files[idx] && !this.isFileComplete(entry, idx)) {
+          primaryIdx = idx;
+          break;
+        }
+      }
+    }
+
+    if (primaryIdx === null) {
+      this.stopSeeding(entry);
+      return;
+    }
+
+    const bounds = entry.fileBounds.get(primaryIdx);
+    if (!bounds) return;
+
+    const primaryIsVideo = VIDEO_EXTS.has(getExt(torrent.files[primaryIdx].name));
+    if (primaryIsVideo) {
+      const head = this.rangeStats(torrent, bounds.headStartPiece, bounds.headEndPiece);
+      const tail = this.rangeStats(torrent, bounds.tailStartPiece, bounds.tailEndPiece);
+      const headTailReady = head.pct >= 100 && tail.pct >= 100;
+
+      if (!headTailReady) {
+        const key = `ht:${primaryIdx}:${bounds.headStartPiece}-${bounds.headEndPiece}:${bounds.tailStartPiece}-${bounds.tailEndPiece}`;
+        if (force || entry.lastRangeKey !== key) {
+          try {
+            torrent.deselect(0, totalPieces - 1, false);
+          } catch {}
+
+          if (head.pct < 100) {
+            torrent.select(bounds.headStartPiece, bounds.headEndPiece, 100);
+            torrent.critical(bounds.headStartPiece, bounds.headEndPiece);
+          } else {
+            torrent.select(bounds.headStartPiece, bounds.headEndPiece, 10);
+          }
+
+          if (bounds.tailStartPiece <= bounds.tailEndPiece && tail.pct < 100) {
+            torrent.select(bounds.tailStartPiece, bounds.tailEndPiece, 100);
+            torrent.critical(bounds.tailStartPiece, bounds.tailEndPiece);
+          }
+
+          entry.lastRangeKey = key;
+        }
+        return;
+      }
+    }
+
     const startSearch =
+      primaryIdx === entry.activeVideoFileIndex &&
       entry.seekPieceCursor !== null &&
       entry.seekPieceCursor >= bounds.firstPiece &&
       entry.seekPieceCursor <= bounds.lastPiece
         ? entry.seekPieceCursor
-        : Math.min(bounds.lastPiece, bounds.headEndPiece + 1);
+        : Math.min(bounds.lastPiece, primaryIsVideo ? bounds.headEndPiece + 1 : bounds.firstPiece);
 
     let cursor: number | null = null;
     for (let p = startSearch; p <= bounds.lastPiece; p++) {
@@ -577,8 +671,8 @@ class BrowserTorrentService {
         break;
       }
     }
-    if (cursor === null && startSearch > bounds.headEndPiece + 1) {
-      for (let p = bounds.headEndPiece + 1; p < startSearch; p++) {
+    if (cursor === null && startSearch > bounds.firstPiece) {
+      for (let p = bounds.firstPiece; p < startSearch; p++) {
         if (!this.isPieceDone(torrent, p)) {
           cursor = p;
           break;
@@ -586,34 +680,33 @@ class BrowserTorrentService {
       }
     }
 
-    if (cursor === null) {
-      if (entry.priorityMode === 'full' && !torrent.done) {
-        const key = `full:${fileIdx}`;
-        if (force || entry.lastRangeKey !== key) {
-          torrent.select(0, totalPieces - 1, 1);
-          entry.lastRangeKey = key;
-        }
-      }
-      return;
-    }
-
-    const winEnd = Math.min(bounds.lastPiece, cursor + LOOKAHEAD_PIECES - 1);
-    const critEnd = Math.min(bounds.lastPiece, cursor + CRITICAL_AHEAD_PIECES - 1);
-    const key = `seq:${fileIdx}:${entry.priorityMode}:${cursor}-${winEnd}`;
+    const selectedKey = Array.from(entry.selectedFileIndices).sort((a, b) => a - b).join(',');
+    const winEnd = cursor !== null ? Math.min(bounds.lastPiece, cursor + LOOKAHEAD_PIECES - 1) : -1;
+    const critEnd = cursor !== null ? Math.min(bounds.lastPiece, cursor + CRITICAL_AHEAD_PIECES - 1) : -1;
+    const key = `seq:${primaryIdx}:${entry.priorityMode}:${selectedKey}:${cursor}-${winEnd}`;
 
     if (force || entry.lastRangeKey !== key) {
       try {
         torrent.deselect(0, totalPieces - 1, false);
       } catch {}
 
-      if (entry.priorityMode === 'full') {
-        torrent.select(0, totalPieces - 1, 1);
-      } else if (entry.priorityMode === 'head-tail-sequential') {
-        torrent.select(bounds.firstPiece, bounds.lastPiece, 1);
+      if (entry.priorityMode !== 'preview-only') {
+        for (const idx of entry.selectedFileIndices) {
+          const fb = entry.fileBounds.get(idx);
+          if (fb) torrent.select(fb.firstPiece, fb.lastPiece, 1);
+        }
+      } else {
+        for (const idx of entry.selectedFileIndices) {
+          if (idx === entry.activeVideoFileIndex) continue;
+          const fb = entry.fileBounds.get(idx);
+          if (fb) torrent.select(fb.firstPiece, fb.lastPiece, 1);
+        }
       }
 
-      torrent.select(cursor, winEnd, 20);
-      torrent.critical(cursor, critEnd);
+      if (cursor !== null) {
+        torrent.select(cursor, winEnd, 20);
+        torrent.critical(cursor, critEnd);
+      }
       entry.lastRangeKey = key;
     }
   }
@@ -629,14 +722,90 @@ class BrowserTorrentService {
 
     entry.activeVideoFileIndex = fileIndex;
     entry.seekPieceCursor = null;
-    if (mode) entry.priorityMode = mode;
-    this.applyPriority(entry, true);
+    entry.selectedFileIndices.add(fileIndex);
+    if (mode) {
+      entry.priorityMode = mode;
+      if (mode === 'full') {
+        entry.torrent.files.forEach((_f, idx) => entry.selectedFileIndices.add(idx));
+      }
+    }
+
+    if (this.areSelectedFilesComplete(entry)) {
+      this.stopSeeding(entry);
+    } else {
+      entry.completedStopped = false;
+      if (entry.paused) {
+        entry.paused = false;
+        try { entry.torrent.resume(); } catch {}
+      }
+      this.applyPriority(entry, true);
+    }
+    this.emit();
+  }
+
+  public selectFiles(
+    id: string,
+    fileIndices: number[],
+    mode?: TorrentPriorityMode
+  ): void {
+    const entry = this.findEntry(id);
+    if (!entry || !entry.torrent || !entry.torrent.ready) return;
+
+    const totalFiles = entry.torrent.files.length;
+    const valid = new Set<number>();
+    for (const raw of fileIndices) {
+      if (Number.isInteger(raw) && raw >= 0 && raw < totalFiles) {
+        valid.add(raw);
+      }
+    }
+
+    entry.selectedFileIndices = valid;
+    if (mode) {
+      entry.priorityMode = mode;
+    } else if (valid.size > 1 && entry.priorityMode === 'preview-only') {
+      entry.priorityMode = 'head-tail-sequential';
+    }
+
+    if (entry.activeVideoFileIndex === null || !valid.has(entry.activeVideoFileIndex)) {
+      let bestVideo: number | null = null;
+      let bestLen = -1;
+      for (const idx of valid) {
+        const f = entry.torrent.files[idx];
+        if (f && VIDEO_EXTS.has(getExt(f.name)) && f.length > bestLen) {
+          bestLen = f.length;
+          bestVideo = idx;
+        }
+      }
+      entry.activeVideoFileIndex =
+        bestVideo !== null ? bestVideo : valid.size > 0 ? Array.from(valid)[0] : null;
+      entry.seekPieceCursor = null;
+    }
+
+    if (valid.size === 0) {
+      entry.paused = true;
+      entry.completedStopped = false;
+      entry.lastRangeKey = 'none';
+      try {
+        if (entry.torrent.pieces.length > 0) {
+          entry.torrent.deselect(0, entry.torrent.pieces.length - 1, false);
+        }
+        entry.torrent.pause();
+      } catch {}
+    } else if (this.areSelectedFilesComplete(entry)) {
+      this.stopSeeding(entry);
+    } else {
+      entry.completedStopped = false;
+      entry.paused = false;
+      try { entry.torrent.resume(); } catch {}
+      this.applyPriority(entry, true);
+    }
+
     this.emit();
   }
 
   public prioritizeSeek(id: string, fileIndex: number, fraction: number): void {
     const entry = this.findEntry(id);
-    if (!entry || !entry.torrent || !entry.torrent.ready) return;
+    if (!entry || !entry.torrent || !entry.torrent.ready || entry.completedStopped) return;
     const bounds = entry.fileBounds.get(fileIndex);
     if (!bounds) return;
 
@@ -673,12 +842,17 @@ class BrowserTorrentService {
         } catch {}
       }
     } else {
-      entry.paused = false;
-      if (entry.torrent && !entry.torrent.destroyed) {
-        try {
-          entry.torrent.resume();
-        } catch {}
-        if (entry.torrent.ready) this.applyPriority(entry, true);
+      if (entry.torrent?.ready && this.areSelectedFilesComplete(entry)) {
+        this.stopSeeding(entry);
+      } else {
+        entry.completedStopped = false;
+        entry.paused = false;
+        if (entry.torrent && !entry.torrent.destroyed) {
+          try {
+            entry.torrent.resume();
+          } catch {}
+          if (entry.torrent.ready) this.applyPriority(entry, true);
+        }
       }
     }
     this.emit();
@@ -1015,6 +1189,7 @@ class BrowserTorrentService {
               mimeType: getMime(file.name),
               extension: ext,
               browserNative: BROWSER_NATIVE_EXTS.has(ext),
+              selected: entry.selectedFileIndices.has(index),
               firstPiece: bounds.firstPiece,
               lastPiece: bounds.lastPiece,
               totalPieces: bounds.totalPieces,
@@ -1038,19 +1213,36 @@ class BrowserTorrentService {
 
     const activeFile =
       entry.activeVideoFileIndex !== null ? files[entry.activeVideoFileIndex] : null;
+    const selectedFileIndices = Array.from(entry.selectedFileIndices)
+      .filter((i) => i >= 0 && i < files.length)
+      .sort((a, b) => a - b);
+
+    let selectedBytes = 0;
+    let selectedDownloaded = 0;
+    for (const idx of selectedFileIndices) {
+      const f = files[idx];
+      if (f) {
+        selectedBytes += f.length;
+        selectedDownloaded += Math.min(f.length, f.downloaded);
+      }
+    }
+    const selectedProgress =
+      selectedBytes > 0
+        ? Math.min(100, Math.round((selectedDownloaded / selectedBytes) * 1000) / 10)
+        : 0;
+    const allSelectedDone =
+      selectedFileIndices.length > 0 &&
+      selectedFileIndices.every((idx) => files[idx] && files[idx].progress >= 99.9);
 
     let status: TorrentPriorityPhase = 'metadata';
     if (entry.error) {
       status = 'error';
-    } else if (entry.paused) {
-      status = 'paused';
     } else if (!ready) {
       status = 'metadata';
-    } else if (
-      torrent?.done ||
-      (activeFile && activeFile.progress >= 100 && entry.priorityMode !== 'full')
-    ) {
+    } else if (entry.completedStopped || allSelectedDone || torrent?.done) {
       status = 'complete';
+    } else if (entry.paused) {
+      status = 'paused';
     } else if (activeFile && !activeFile.headTailReady) {
       status = 'head-tail';
     } else {
@@ -1059,11 +1251,11 @@ class BrowserTorrentService {
 
     const totalBytes = torrent?.length || 0;
     const downloadedBytes = torrent?.downloaded || 0;
-    const speed = entry.paused ? 0 : torrent?.downloadSpeed || 0;
+    const stopped = entry.paused || entry.completedStopped || status === 'complete';
+    const speed = stopped ? 0 : torrent?.downloadSpeed || 0;
+    const remainingSelected = Math.max(0, selectedBytes - selectedDownloaded);
     const etaSeconds =
-      speed > 0 && totalBytes > downloadedBytes
-        ? Math.ceil((totalBytes - downloadedBytes) / speed)
-        : 0;
+      speed > 0 && remainingSelected > 0 ? Math.ceil(remainingSelected / speed) : 0;
 
     return {
       id: entry.id,
@@ -1079,13 +1271,17 @@ class BrowserTorrentService {
       uploadedBytes: torrent?.uploaded || 0,
       totalBytes,
       downloadSpeedBps: speed,
-      uploadSpeedBps: entry.paused ? 0 : torrent?.uploadSpeed || 0,
-      numPeers: entry.paused ? 0 : torrent?.numPeers || 0,
+      uploadSpeedBps: stopped ? 0 : torrent?.uploadSpeed || 0,
+      numPeers: stopped ? 0 : torrent?.numPeers || 0,
       ratio: Math.round((torrent?.ratio || 0) * 100) / 100,
       etaSeconds,
       pieceLength: torrent?.pieceLength || 0,
       totalPieces: torrent?.pieces?.length || 0,
       files,
+      selectedFileIndices,
+      selectedBytes,
+      selectedProgress,
+      seedingStopped: entry.completedStopped || status === 'complete',
       activeVideoFileIndex: entry.activeVideoFileIndex,
       headTailReady: activeFile ? activeFile.headTailReady : false,
       headProgress: activeFile ? activeFile.headProgress : 0,

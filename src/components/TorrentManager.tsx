@@ -52,6 +52,11 @@ interface TorrentManagerProps {
     fileIndex: number,
     mode?: TorrentPriorityMode
   ) => void;
+  onSelectFiles: (
+    torrent: TorrentJob,
+    fileIndices: number[],
+    mode?: TorrentPriorityMode
+  ) => void;
   onControlTorrent: (torrent: TorrentJob, action: 'pause' | 'resume') => void;
   onDeleteTorrent: (torrent: TorrentJob) => Promise<void>;
 }
@@ -86,6 +91,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
   onAddMagnet,
   onAddTorrentFile,
   onPrioritizeFile,
+  onSelectFiles,
   onControlTorrent,
   onDeleteTorrent,
 }) => {
@@ -234,7 +240,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
       case 'complete':
         return (
           <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 rounded flex items-center gap-1">
-            <CheckCircle2 className="w-3 h-3" /> Completed
+            <CheckCircle2 className="w-3 h-3" /> Completed · Seeding Stopped
           </span>
         );
       case 'paused':
@@ -528,6 +534,16 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                       <span>
                         Size: <strong className="text-slate-200">{formatBytes(torrent.totalBytes)}</strong>
                       </span>
+                      {torrent.selectedFileIndices.length > 0 &&
+                        torrent.selectedFileIndices.length < torrent.files.length && (
+                          <span>
+                            Selected:{' '}
+                            <strong className="text-cyan-300">
+                              {torrent.selectedFileIndices.length}/{torrent.files.length} ·{' '}
+                              {formatBytes(torrent.selectedBytes)} ({torrent.selectedProgress.toFixed(1)}%)
+                            </strong>
+                          </span>
+                        )}
                       <span>
                         Downloaded:{' '}
                         <strong className="text-cyan-300">
@@ -557,7 +573,7 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                       </button>
                     )}
 
-                    {torrent.status === 'paused' ? (
+                    {torrent.status === 'complete' ? null : torrent.status === 'paused' ? (
                       <button
                         onClick={() => onControlTorrent(torrent, 'resume')}
                         className="px-3 py-1.5 text-xs font-bold text-emerald-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg flex items-center gap-1.5"
@@ -584,7 +600,9 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                         className="px-3 py-1.5 text-xs font-bold text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg flex items-center gap-1.5"
                       >
                         <FolderOpen className="w-3.5 h-3.5 text-cyan-400" />
-                        <span>Files ({torrent.files.length})</span>
+                        <span>
+                          Files ({torrent.selectedFileIndices.length}/{torrent.files.length})
+                        </span>
                         {isExpanded ? (
                           <ChevronUp className="w-3.5 h-3.5" />
                         ) : (
@@ -652,12 +670,42 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                 )}
 
                 {isExpanded && torrent.files.length > 0 && (
-                  <div className="border-t border-slate-800 pt-3 space-y-2">
+                  <div className="border-t border-slate-800 pt-3 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400 px-1">
                       <span className="uppercase font-bold flex items-center gap-1.5">
-                        <HardDrive className="w-3.5 h-3.5 text-cyan-400" /> Torrent Contents
+                        <HardDrive className="w-3.5 h-3.5 text-cyan-400" /> Select Files to Download ({torrent.selectedFileIndices.length}/{torrent.files.length})
                       </span>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          onClick={() =>
+                            onSelectFiles(
+                              torrent,
+                              torrent.files.filter((f) => f.isVideo).map((f) => f.index)
+                            )
+                          }
+                          className="px-2 py-0.5 rounded text-[10px] font-bold border bg-slate-950 text-cyan-300 border-slate-800 hover:border-cyan-500/40"
+                        >
+                          Videos
+                        </button>
+                        <button
+                          onClick={() =>
+                            onSelectFiles(
+                              torrent,
+                              torrent.files.map((f) => f.index),
+                              'full'
+                            )
+                          }
+                          className="px-2 py-0.5 rounded text-[10px] font-bold border bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600"
+                        >
+                          All
+                        </button>
+                        <button
+                          onClick={() => onSelectFiles(torrent, [])}
+                          className="px-2 py-0.5 rounded text-[10px] font-bold border bg-slate-950 text-slate-400 border-slate-800 hover:text-white"
+                        >
+                          None
+                        </button>
+                        <span className="text-slate-700 mx-0.5">|</span>
                         {(['preview-only', 'head-tail-sequential', 'full'] as TorrentPriorityMode[]).map(
                           (m) => (
                             <button
@@ -686,23 +734,54 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                       </div>
                     </div>
 
-                    <div className="space-y-1.5 max-h-80 overflow-y-auto pr-1">
+                    <div className="space-y-1.5 max-h-96 overflow-y-auto pr-1">
                       {torrent.files.map((file) => {
                         const isSelectedPreview =
                           previewTarget?.engine === torrent.engine &&
                           previewTarget?.torrentId === torrent.id &&
                           previewTarget?.fileIndex === file.index;
+                        const isFileChecked =
+                          typeof file.selected === 'boolean'
+                            ? file.selected
+                            : torrent.selectedFileIndices.includes(file.index);
                         const isSaving = savingKey === `${torrent.id}:${file.index}`;
+                        const normalizedPath = file.path.replace(/\\/g, '/');
+                        const lastSlash = normalizedPath.lastIndexOf('/');
+                        const folderPath = lastSlash > 0 ? normalizedPath.slice(0, lastSlash) : '';
+
+                        const toggleFileSelection = () => {
+                          const current = new Set(torrent.selectedFileIndices);
+                          if (isFileChecked) {
+                            current.delete(file.index);
+                          } else {
+                            current.add(file.index);
+                          }
+                          onSelectFiles(torrent, Array.from(current).sort((a, b) => a - b));
+                        };
+
                         return (
                           <div
                             key={file.index}
                             className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-xl border text-xs font-mono transition-colors ${
                               isSelectedPreview
                                 ? 'bg-cyan-500/10 border-cyan-500/40'
-                                : 'bg-slate-950/70 border-slate-800/80 hover:border-slate-700'
+                                : isFileChecked
+                                ? 'bg-slate-950/90 border-slate-700/80 hover:border-cyan-500/30'
+                                : 'bg-slate-950/40 border-slate-800/60 opacity-70 hover:opacity-100'
                             }`}
                           >
                             <div className="min-w-0 flex items-center gap-2.5 flex-1">
+                              <input
+                                type="checkbox"
+                                checked={isFileChecked}
+                                onChange={toggleFileSelection}
+                                className="w-4 h-4 rounded border-slate-600 bg-slate-900 accent-cyan-400 cursor-pointer shrink-0"
+                                title={
+                                  isFileChecked
+                                    ? 'Uncheck to skip downloading this file'
+                                    : 'Check to download this file'
+                                }
+                              />
                               {file.isVideo ? (
                                 <FileVideo className="w-4 h-4 text-cyan-400 shrink-0" />
                               ) : file.isAudio ? (
@@ -711,16 +790,26 @@ export const TorrentManager: React.FC<TorrentManagerProps> = ({
                                 <FileText className="w-4 h-4 text-slate-500 shrink-0" />
                               )}
                               <div className="min-w-0 flex-1">
+                                {folderPath && (
+                                  <div className="text-[10px] text-slate-500 truncate" title={folderPath}>
+                                    {folderPath}/
+                                  </div>
+                                )}
                                 <div className="text-slate-200 truncate font-semibold" title={file.path}>
                                   {file.name}
                                 </div>
                                 <div className="text-[10px] text-slate-500 flex flex-wrap items-center gap-2.5">
                                   <span>{formatBytes(file.length)}</span>
-                                  <span className="text-cyan-400">{file.progress.toFixed(1)}%</span>
+                                  <span className={file.progress >= 99.9 ? 'text-emerald-400 font-bold' : 'text-cyan-400'}>
+                                    {file.progress >= 99.9 ? '100% · Done' : `${file.progress.toFixed(1)}%`}
+                                  </span>
                                   {file.isVideo && (
                                     <span>
                                       H:{file.headProgress.toFixed(0)}% / T:{file.tailProgress.toFixed(0)}%
                                     </span>
+                                  )}
+                                  {!isFileChecked && file.progress < 99.9 && (
+                                    <span className="text-slate-500">Skipped</span>
                                   )}
                                 </div>
                               </div>

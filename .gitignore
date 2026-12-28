@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+data/settings.json
+data/settings.json.*.bak
+data/settings.json.tmp.*
+

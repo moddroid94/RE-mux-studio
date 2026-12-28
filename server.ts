@@ -1,7 +1,9 @@
 import { execSync, spawn } from 'child_process';
+import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import { Readable } from 'stream';
 import { createServer as createViteServer } from 'vite';
 import {
   AudioTrack,
@@ -19,6 +21,7 @@ import {
 } from './src/utils/commandGenerator.js';
 import { parseStreamManifest } from './src/utils/manifestParser.js';
 import { TorrentRelay, validateTorrentBuffer } from './server/torrentRelay.js';
+import { SettingsStore } from './server/settingsStore.js';
 
 interface ActiveJobInternal {
   job: DownloadJob;
@@ -282,6 +285,12 @@ async function resolveStreamManifest(
       }
     }
   }
+
+  const usedHeaders: Record<string, string> = {};
+  headers.forEach((h) => {
+    if (h.key && h.value) usedHeaders[h.key] = h.value;
+  });
+  analysis.headersUsed = usedHeaders;
 
   return analysis;
 }
@@ -966,12 +975,62 @@ async function startServer() {
   });
   app.use('/downloads', express.static(DOWNLOADS_DIR));
 
+  // Persistent JSON settings & presets store (outside app source so updates never overwrite custom presets)
+  const settingsStore = new SettingsStore({
+    adjustPermissions: adjustFilePermissionsAndOwnership,
+  });
+  settingsStore.load();
+
+  // Persistent download presets & settings JSON API
+  app.get('/api/settings', (_req: Request, res: Response) => {
+    try {
+      const settings = settingsStore.load();
+      return res.json({
+        success: true,
+        settings,
+        settingsPath: path.relative(process.cwd(), settingsStore.filePath) || settingsStore.filePath,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to read settings file.' });
+    }
+  });
+
+  app.put('/api/settings', (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const settings = settingsStore.update({
+        presets: body.presets,
+        selectedPresetId: body.selectedPresetId,
+        commandConfig: body.commandConfig,
+      });
+      return res.json({
+        success: true,
+        settings,
+        settingsPath: path.relative(process.cwd(), settingsStore.filePath) || settingsStore.filePath,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to save settings file.' });
+    }
+  });
+
+  app.get('/api/settings/export', (_req: Request, res: Response) => {
+    try {
+      const settings = settingsStore.load();
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="settings.json"');
+      return res.send(JSON.stringify(settings, null, 2) + '\n');
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to export settings.' });
+    }
+  });
+
   // System status
   app.get('/api/system-status', (_req: Request, res: Response) => {
     return res.json({
       hasNm3u8dl: HAS_NM3U8DL,
       hasFfmpeg: HAS_FFMPEG,
       downloadsDir: DOWNLOADS_DIR,
+      settingsFile: settingsStore.filePath,
       isDocker: fs.existsSync('/.dockerenv'),
     });
   });
@@ -1297,6 +1356,30 @@ async function startServer() {
     }
   });
 
+  app.post('/api/torrent/:id/select-files', (req: Request, res: Response) => {
+    try {
+      const rawIndices = req.body?.fileIndices;
+      if (!Array.isArray(rawIndices) || rawIndices.length > 5000) {
+        return res.status(400).json({ error: 'fileIndices must be an array of file indexes.' });
+      }
+      const parsed: number[] = [];
+      for (const item of rawIndices) {
+        const n = Number(item);
+        if (!Number.isInteger(n) || n < 0) {
+          return res.status(400).json({ error: 'Every file index must be a non-negative integer.' });
+        }
+        parsed.push(n);
+      }
+      const updated = torrentRelay.selectFiles(req.params.id, parsed, req.body?.mode);
+      if (!updated) {
+        return res.status(404).json({ error: 'Torrent not found or metadata not ready.' });
+      }
+      return res.json({ success: true, torrent: updated });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to update selected files.' });
+    }
+  });
+
   app.post('/api/torrent/:id/control', (req: Request, res: Response) => {
     const action = req.body?.action;
     if (action !== 'pause' && action !== 'resume') {
@@ -1326,28 +1409,234 @@ async function startServer() {
     torrentRelay.downloadFile(req, res, req.params.id, parseInt(req.params.fileIndex, 10));
   });
 
-  // HLS/DASH proxy
+  // Opaque short-lived session store so custom stream headers (Referer, Origin, Authorization, Cookie)
+  // are never placed in query URLs or rewritten playlist links.
+  interface ProxyHeaderSession {
+    headers: Record<string, string>;
+    expiresAt: number;
+  }
+  const PROXY_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+  const MAX_PROXY_SESSIONS = 200;
+  const FORBIDDEN_PROXY_HEADERS = new Set([
+    'host',
+    'connection',
+    'content-length',
+    'transfer-encoding',
+    'keep-alive',
+    'te',
+    'trailer',
+    'upgrade',
+    'proxy-authorization',
+    'proxy-authenticate',
+    'accept-encoding',
+  ]);
+  const proxySessions = new Map<string, ProxyHeaderSession>();
+
+  const pruneProxySessions = () => {
+    const now = Date.now();
+    for (const [key, session] of proxySessions) {
+      if (session.expiresAt <= now) proxySessions.delete(key);
+    }
+    while (proxySessions.size > MAX_PROXY_SESSIONS) {
+      const oldestKey = proxySessions.keys().next().value;
+      if (!oldestKey) break;
+      proxySessions.delete(oldestKey);
+    }
+  };
+
+  const sanitizeProxyHeaders = (raw: unknown): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (!item || typeof item !== 'object') continue;
+        const k = typeof (item as any).key === 'string' ? (item as any).key.trim() : '';
+        const v = typeof (item as any).value === 'string' ? (item as any).value.trim() : '';
+        if (k && v && !FORBIDDEN_PROXY_HEADERS.has(k.toLowerCase()) && !/[\r\n]/.test(k + v)) {
+          out[k] = v;
+        }
+      }
+    } else if (raw && typeof raw === 'object') {
+      for (const [kRaw, vRaw] of Object.entries(raw as Record<string, unknown>)) {
+        const k = kRaw.trim();
+        const v = typeof vRaw === 'string' ? vRaw.trim() : '';
+        if (k && v && !FORBIDDEN_PROXY_HEADERS.has(k.toLowerCase()) && !/[\r\n]/.test(k + v)) {
+          out[k] = v;
+        }
+      }
+    }
+    return out;
+  };
+
+  const resolveProxyUri = (rawUri: string, baseUrl: string): string => {
+    try {
+      return new URL(rawUri, baseUrl).toString();
+    } catch {
+      return rawUri;
+    }
+  };
+
+  const buildProxyLink = (absUrl: string, hid: string): string => {
+    return `/api/proxy?url=${encodeURIComponent(absUrl)}${hid ? `&hid=${encodeURIComponent(hid)}` : ''}`;
+  };
+
+  const rewriteHlsManifest = (text: string, baseUrl: string, hid: string): string => {
+    return text
+      .split(/\r?\n/)
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith('#')) {
+          return line.replace(/URI="([^"]+)"/gi, (_match, uri: string) => {
+            const abs = resolveProxyUri(uri, baseUrl);
+            if (!/^https?:\/\//i.test(abs)) return `URI="${uri}"`;
+            return `URI="${buildProxyLink(abs, hid)}"`;
+          });
+        }
+        const abs = resolveProxyUri(trimmed, baseUrl);
+        if (!/^https?:\/\//i.test(abs)) return line;
+        return buildProxyLink(abs, hid);
+      })
+      .join('\n');
+  };
+
+  const rewriteDashManifest = (text: string, finalUrl: string): string => {
+    const baseDir = new URL('.', finalUrl).toString();
+    const withAbsoluteBases = text.replace(
+      /(<BaseURL[^>]*>)([^<]+)(<\/BaseURL>)/gi,
+      (_m, open: string, val: string, close: string) => {
+        const trimmed = val.trim();
+        if (!trimmed) return `${open}${val}${close}`;
+        const abs = resolveProxyUri(trimmed, finalUrl);
+        return `${open}${abs}${close}`;
+      }
+    );
+    // Ensure a Period-less top-level BaseURL exists so relative SegmentTemplate/media URLs
+    // resolve against the upstream server instead of localhost/api/.
+    const hasTopLevelBaseUrl = /<MPD\b[^>]*>(?:(?!<Period\b)[\s\S])*?<BaseURL\b/i.test(withAbsoluteBases);
+    if (!hasTopLevelBaseUrl) {
+      return withAbsoluteBases.replace(
+        /(<MPD\b[^>]*>)/i,
+        `$1\n  <BaseURL>${baseDir.replace(/&/g, '&amp;')}</BaseURL>`
+      );
+    }
+    return withAbsoluteBases;
+  };
+
+  app.post('/api/proxy/session', (req: Request, res: Response) => {
+    pruneProxySessions();
+    const cleanHeaders = sanitizeProxyHeaders(req.body?.headers);
+    if (Object.keys(cleanHeaders).length === 0) {
+      return res.json({ success: true, hid: '' });
+    }
+    const hid = crypto.randomBytes(16).toString('hex');
+    proxySessions.set(hid, {
+      headers: cleanHeaders,
+      expiresAt: Date.now() + PROXY_SESSION_TTL_MS,
+    });
+    return res.json({ success: true, hid });
+  });
+
+  // HLS/DASH CORS + Header Proxy (manifest rewriting + Range streaming)
   app.get('/api/proxy', async (req: Request, res: Response) => {
-    const targetUrl = req.query.url as string;
+    const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const hid = typeof req.query.hid === 'string' ? req.query.hid.trim() : '';
     if (!targetUrl) return res.status(400).send('URL query parameter required');
 
+    let parsedTarget: URL;
     try {
-      const response = await fetch(targetUrl, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          Accept: '*/*',
-        },
+      parsedTarget = new URL(targetUrl);
+    } catch {
+      return res.status(400).send('Invalid target URL');
+    }
+    if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
+      return res.status(400).send('Only http/https URLs are supported');
+    }
+
+    const upstreamHeaders: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      Accept: '*/*',
+    };
+
+    if (hid) {
+      const session = proxySessions.get(hid);
+      if (session && session.expiresAt > Date.now()) {
+        Object.assign(upstreamHeaders, session.headers);
+      }
+    }
+
+    if (typeof req.headers.range === 'string' && req.headers.range) {
+      upstreamHeaders['Range'] = req.headers.range;
+    }
+
+    try {
+      const response = await fetch(parsedTarget.toString(), {
+        headers: upstreamHeaders,
+        redirect: 'follow',
       });
-      if (!response.ok) {
+      if (!response.ok && response.status !== 206) {
         return res.status(response.status).send(`Proxy error: ${response.statusText}`);
       }
-      res.setHeader('Content-Type', response.headers.get('content-type') || 'text/plain');
+
+      const finalUrl = response.url || parsedTarget.toString();
+      const contentType = response.headers.get('content-type') || '';
+      const lowerUrl = finalUrl.toLowerCase().split('?')[0];
+      const lowerCt = contentType.toLowerCase();
+
       res.setHeader('Access-Control-Allow-Origin', '*');
-      const bodyBuffer = await response.arrayBuffer();
-      return res.send(Buffer.from(bodyBuffer));
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+
+      const looksLikeHls =
+        lowerUrl.endsWith('.m3u8') ||
+        lowerCt.includes('mpegurl');
+      const looksLikeDash =
+        lowerUrl.endsWith('.mpd') ||
+        lowerCt.includes('dash+xml');
+
+      if (looksLikeHls) {
+        const text = await response.text();
+        if (text.trimStart().startsWith('#EXTM3U')) {
+          const rewritten = rewriteHlsManifest(text, finalUrl, hid);
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          return res.status(200).send(rewritten);
+        }
+        res.setHeader('Content-Type', contentType || 'text/plain; charset=utf-8');
+        return res.status(response.status).send(text);
+      }
+
+      if (looksLikeDash) {
+        const text = await response.text();
+        const rewritten = text.includes('<MPD') ? rewriteDashManifest(text, finalUrl) : text;
+        res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(200).send(rewritten);
+      }
+
+      // Pass through binary segments, keys, subtitles, and byte ranges via streaming
+      res.status(response.status);
+      if (contentType) res.setHeader('Content-Type', contentType);
+      const acceptRanges = response.headers.get('accept-ranges');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      const contentRange = response.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      const contentLength = response.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+
+      if (!response.body) {
+        return res.end();
+      }
+      const nodeStream = Readable.fromWeb(response.body as any);
+      req.on('close', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      return nodeStream.pipe(res);
     } catch (err: any) {
-      return res.status(500).send(`Proxy error: ${err.message}`);
+      return res.status(502).send(`Proxy error: ${err.message}`);
     }
   });
 

@@ -242,3 +242,60 @@ export function saveCommandConfig(config: CommandConfig): void {
     console.error('[Preset Storage] Failed to save command config:', err);
   }
 }
+
+export interface ServerSettingsPayload {
+  version: number;
+  updatedAt: string;
+  selectedPresetId: string;
+  commandConfig: CommandConfig;
+  presets: Preset[];
+}
+
+export async function fetchServerSettings(): Promise<{
+  settings: ServerSettingsPayload;
+  settingsPath: string;
+} | null> {
+  try {
+    const res = await fetch('/api/settings');
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.success && data.settings && Array.isArray(data.settings.presets)) {
+      return {
+        settings: data.settings as ServerSettingsPayload,
+        settingsPath: typeof data.settingsPath === 'string' ? data.settingsPath : 'data/settings.json',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function persistServerSettings(patch: {
+  presets?: Preset[];
+  selectedPresetId?: string;
+  commandConfig?: CommandConfig;
+}): Promise<{
+  settings: ServerSettingsPayload;
+  settingsPath: string;
+} | null> {
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.success && data.settings && Array.isArray(data.settings.presets)) {
+      return {
+        settings: data.settings as ServerSettingsPayload,
+        settingsPath: typeof data.settingsPath === 'string' ? data.settingsPath : 'data/settings.json',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+

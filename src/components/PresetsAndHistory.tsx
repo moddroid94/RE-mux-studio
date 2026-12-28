@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Bookmark,
   Plus,
@@ -9,11 +9,12 @@ import {
   Sparkles,
   Layers,
   Settings2,
-  Sliders,
   Cpu,
   Shield,
   Save,
-  RotateCcw,
+  Download,
+  Upload,
+  FileJson,
 } from 'lucide-react';
 import { CommandConfig, DownloadJob, Preset } from '../types/stream';
 
@@ -26,6 +27,12 @@ interface PresetsAndHistoryProps {
   onSavePreset: (preset: Preset) => void;
   onDeletePreset: (presetId: string) => void;
   jobs: DownloadJob[];
+  settingsPath?: string;
+  onImportSettings?: (raw: {
+    presets?: Preset[];
+    selectedPresetId?: string;
+    commandConfig?: Partial<CommandConfig>;
+  }) => Promise<boolean>;
 }
 
 export const PresetsAndHistory: React.FC<PresetsAndHistoryProps> = ({
@@ -37,10 +44,14 @@ export const PresetsAndHistory: React.FC<PresetsAndHistoryProps> = ({
   onSavePreset,
   onDeletePreset,
   jobs,
+  settingsPath = 'data/settings.json',
+  onImportSettings,
 }) => {
   const [newPresetName, setNewPresetName] = useState('');
   const [newPresetDesc, setNewPresetDesc] = useState('');
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
+  const [importErrorMsg, setImportErrorMsg] = useState<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const activePreset = presets.find((p) => p.id === selectedPresetId) || presets[0];
 
@@ -77,28 +88,88 @@ export const PresetsAndHistory: React.FC<PresetsAndHistoryProps> = ({
     setTimeout(() => setSaveSuccessMsg(null), 2500);
   };
 
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onImportSettings) return;
+    setImportErrorMsg(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.presets)) {
+        setImportErrorMsg('Invalid settings JSON (expected a "presets" array).');
+        return;
+      }
+      const ok = await onImportSettings(parsed);
+      if (ok) {
+        setSaveSuccessMsg(`Imported presets from "${file.name}"!`);
+        setTimeout(() => setSaveSuccessMsg(null), 3000);
+      } else {
+        setImportErrorMsg('Failed to save imported presets to settings file.');
+      }
+    } catch {
+      setImportErrorMsg('Could not parse JSON file.');
+    }
+  };
+
   return (
     <div className="space-y-6 pb-12">
       {/* Presets Gallery Header */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
             <h2 className="text-xl font-bold text-white flex items-center gap-2">
               <Bookmark className="w-5 h-5 text-purple-400" />
               Presets & Settings Hub
             </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Manage reusable download configurations, container formats, and muxing settings. Presets and settings automatically persist in browser storage.
+            <p className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+              <span>Manage reusable download configurations. Stored persistently in</span>
+              <code className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-cyan-300 font-mono text-[11px]">
+                <FileJson className="w-3 h-3" /> {settingsPath}
+              </code>
+              <span>so updates keep your custom presets.</span>
             </p>
           </div>
 
-          {saveSuccessMsg && (
-            <span className="px-3 py-1.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-xs font-bold rounded-lg flex items-center gap-1.5 animate-in fade-in">
-              <Check className="w-4 h-4 text-emerald-400" />
-              {saveSuccessMsg}
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href="/api/settings/export"
+              download="settings.json"
+              className="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 text-slate-200 border border-slate-700 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" /> Export JSON
+            </a>
+            {onImportSettings && (
+              <>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleImportFile}
+                  className="hidden"
+                />
+                <button
+                  onClick={() => importInputRef.current?.click()}
+                  className="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 text-slate-200 border border-slate-700 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
+                >
+                  <Upload className="w-3.5 h-3.5 text-purple-400" /> Import JSON
+                </button>
+              </>
+            )}
+            {saveSuccessMsg && (
+              <span className="px-3 py-1.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-xs font-bold rounded-lg flex items-center gap-1.5 animate-in fade-in">
+                <Check className="w-4 h-4 text-emerald-400" />
+                {saveSuccessMsg}
+              </span>
+            )}
+          </div>
         </div>
+
+        {importErrorMsg && (
+          <div className="px-3 py-2 bg-red-500/10 border border-red-500/30 rounded-lg text-xs text-red-300 font-mono">
+            {importErrorMsg}
+          </div>
+        )}
 
         {/* Presets Cards Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 pt-2">
@@ -218,7 +289,7 @@ export const PresetsAndHistory: React.FC<PresetsAndHistoryProps> = ({
               Active Preset Settings & Flags
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Configure parameters for the active preset ({activePreset?.name}). Changes are automatically saved to your browser.
+              Configure parameters for the active preset ({activePreset?.name}). Changes are automatically saved to {settingsPath}.
             </p>
           </div>
 
